@@ -1,7 +1,7 @@
 /* VerifOpt WebUI controller: reactive state, safe DOM builders, live SSE monitor. */
 
 import * as api from "./api.js";
-import { applyI18n, formatApiError, getLang, initLang, setLang, t } from "./i18n.js";
+import { applyI18n, formatApiError, getLang, getLocale, initLang, setLang, t } from "./i18n.js";
 
 const ALL_QTYPES = ["q8_0", "q6_K", "q5_K", "q4_K", "mxfp4", "iq4_nl", "iq4_xs", "iq3_s", "iq3_xxs"];
 const DEFAULT_STAGES = ["inspect", "calib", "fisher", "pass1", "pass2", "e2e_polish", "write", "verify", "done"];
@@ -172,12 +172,12 @@ function buildFacts(items, wide = false) {
 
 function fmtNum(val, digits = 2) {
   if (val === null || val === undefined || val === "" || Number.isNaN(Number(val))) return "—";
-  return Number(val).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  return Number(val).toLocaleString(getLocale(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
 function fmtInt(val) {
   if (val === null || val === undefined || Number.isNaN(Number(val))) return "—";
-  return Number(val).toLocaleString("en-US");
+  return Number(val).toLocaleString(getLocale());
 }
 
 function fmtParams(count, countB) {
@@ -198,7 +198,7 @@ function fmtSec(sec) {
 
 function fmtTime(epochSec) {
   if (!epochSec) return "—";
-  return new Date(Number(epochSec) * 1000).toLocaleString(getLang() === "ja" ? "ja-JP" : "en-US", {
+  return new Date(Number(epochSec) * 1000).toLocaleString(getLocale(), {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
   });
 }
@@ -312,8 +312,8 @@ function toggleTheme() {
 
 function syncLangUI() {
   const lang = getLang();
-  for (const r of document.querySelectorAll('input[name="lang"]')) {
-    r.checked = r.value === lang;
+  for (const btn of document.querySelectorAll(".lang-switch [data-lang]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.lang === lang));
   }
   applyI18n(document);
   renderAll();
@@ -1941,10 +1941,9 @@ function renderAll() {
 }
 
 function wireEvents() {
-  for (const r of document.querySelectorAll('input[name="lang"]')) {
-    r.addEventListener("change", (e) => {
-      if (!e.target.checked) return;
-      setLang(e.target.value);
+  for (const btn of document.querySelectorAll(".lang-switch [data-lang]")) {
+    btn.addEventListener("click", () => {
+      setLang(btn.dataset.lang);
       syncLangUI();
     });
   }

@@ -1,9 +1,9 @@
-# VerifOpt WebUI（日本語 / English）
+# VerifOpt WebUI（日本語 / English / 简体中文 / 한국어）
 
 Windows・Linux 両対応、Node ビルド不要の VerifOpt 形式検証ワークベンチ WebUI です。
 入力モデル（LLM・Diffusion 画像生成 / 拡散言語モデル・3DGS）を選択するとモダリティ・形式・量子化状態を自動認識し、劣化許容レベル（Level 0–4）と保存形式・詳細パラメータを指定して最適化・Zero-TCB Rust 検証を実行できます。
 
-Cross-platform (Windows & Linux) bilingual Japanese/English WebUI for VerifOpt, backed directly by `src/verifopt_sdk.py` with zero runtime Node build step.
+Cross-platform (Windows & Linux) multilingual WebUI (Japanese / English / Simplified Chinese / Korean) for VerifOpt, backed directly by `src/verifopt_sdk.py` with zero runtime Node build step.
 
 ---
 
@@ -43,7 +43,7 @@ chmod +x webui/start_webui.sh
 python webui/server.py --host 127.0.0.1 --port 8765
 ```
 
-ブラウザで `http://127.0.0.1:8765` を開きます（既定言語は日本語、ヘッダー右上で `日本語 / EN` とライト/ダークテーマを即時切替できます）。
+ブラウザで `http://127.0.0.1:8765` を開きます（既定言語は日本語、ヘッダー右上で `日本語 / EN / 中文 / 한국어` とライト/ダークテーマを即時切替できます）。
 
 モデルのパスは貼り付け・ドロップで自動解析され、`models/` 内のモデルはワンクリックで選べます。デザイントークン・状態色・レイアウト規則は [`DESIGN.md`](DESIGN.md) を参照してください。
 Paths can be pasted or dropped to auto-inspect; models in `models/` are one click away. See [`DESIGN.md`](DESIGN.md) for tokens, state colours and layout rules.

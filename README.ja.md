@@ -108,7 +108,7 @@ flowchart LR
 
 ---
 
-## WebUI（Windows / Linux・日本語 / 英語対応）
+## WebUI（Windows / Linux・日本語 / English / 简体中文 / 한국어 対応）
 
 ファイルまたはフォルダを選ぶだけで **形式・モダリティ（LLM / Diffusion 画像生成 / 拡散 LM / 3DGS）・トポロジ・既存量子化状態** を自動認識し、劣化許容レベル（`Level 0〜4`）や詳細パラメータ、SSE ライブ進捗、Rust Zero-TCB 検証証明書までブラウザ上で完結できます。
 
@@ -196,6 +196,26 @@ docker run --rm -v "$(pwd)/why3:/work" verifopt-why3:latest prove -P z3 -a split
 ```
 
 検証結果：**定理 `1,917 / 1,917` + 監査 `140 / 140` = 計 `2,057 / 2,057 Valid`（公理 `0`）**。
+
+---
+
+## 参考文献
+
+- **直交回転・外れ値平滑化**
+  - Z. Liu et al., *SpinQuant: LLM Quantization with Learned Rotations* (2024).
+  - S. Ashkboos et al., *QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs* (2024).
+  - G. Xiao et al., *SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models* (2022).
+- **Hessian 誤差フィードバック量子化**
+  - A. Tseng et al., *QuIP#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks* (2024).
+  - E. Frantar et al., *GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers* (2022).
+- **形式検証・推論ランタイム**
+  - J.-C. Filliâtre and A. Paskevich, *Why3 — Where Programs Meet Provers* (ESOP 2013).
+  - L. de Moura and N. Bjørner, *Z3: An Efficient SMT Solver* (TACAS 2008).
+  - G. Gerganov et al., *llama.cpp & GGUF* (`ggml-org/llama.cpp`).
+- **3DGS・併合フォーマット・評価対象モデル**
+  - B. Kerbl et al., *3D Gaussian Splatting for Real-Time Radiance Field Rendering* (SIGGRAPH 2023).
+  - Niantic Spatial, *SPZ v4 Compressed 3D Gaussian Splat Format* (`nianticlabs/spz`).
+  - 評価対象モデル群: Liquid AI (`LFM2` / `LFM3`), Unsloth (`Q4_K_M`), OpenMOSS (`MOSS-Image`), Rhine AI (`basil-1b`), Stability AI (`SD-Turbo`).
 
 ---
 

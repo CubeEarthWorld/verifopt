@@ -14,12 +14,12 @@
     var saved = localStorage.getItem("verifopt_theme");
     var dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
     d.dataset.theme = dark ? "dark" : "light";
-    d.lang = localStorage.getItem("verifopt_lang") === "en" ? "en" : "ja";
+    var langMap = { ja: "ja", en: "en", zh: "zh-Hans", ko: "ko" };
+    d.lang = langMap[localStorage.getItem("verifopt_lang")] || "ja";
   } catch (e) { /* storage unavailable: keep defaults */ }
 })();
 </script>
 <link rel="stylesheet" href="/static/styles.css">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='1' y='1' width='26' height='26' rx='6' fill='%2316181B'/%3E%3Cpath d='M8 11l6 9.5L20 11' fill='none' stroke='%23fff' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 </head>
 <body>
 
@@ -54,11 +54,6 @@
 <header class="topbar">
   <div class="container topbar-inner">
     <div class="brand">
-      <svg class="brand-mark" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
-        <rect class="brand-mark-bg" x="1" y="1" width="26" height="26" rx="6"/>
-        <path class="brand-mark-rule" d="M7 7.25h14M7 5.75v3M14 5.75v3M21 5.75v3"/>
-        <path class="brand-mark-v" d="M8 11.5l6 9.5 6-9.5"/>
-      </svg>
       <span class="brand-name">VerifOpt</span>
       <span class="badge badge-neutral" id="champion-badge" data-i18n-title="header.championTitle">
         <svg class="icon icon-sm" aria-hidden="true"><use href="#i-shield"/></svg>
@@ -80,9 +75,11 @@
     </nav>
 
     <div class="topbar-controls">
-      <div class="seg seg-sm" role="radiogroup" data-i18n-aria-label="header.langLabel">
-        <label><input type="radio" name="lang" value="ja"><span lang="ja">日本語</span></label>
-        <label><input type="radio" name="lang" value="en"><span lang="en">EN</span></label>
+      <div class="seg seg-sm lang-switch" role="group" data-i18n-aria-label="header.langLabel">
+        <button type="button" class="seg-btn" data-lang="ja" aria-pressed="true" lang="ja">日本語</button>
+        <button type="button" class="seg-btn" data-lang="en" aria-pressed="false" lang="en">EN</button>
+        <button type="button" class="seg-btn" data-lang="zh" aria-pressed="false" lang="zh-Hans">中文</button>
+        <button type="button" class="seg-btn" data-lang="ko" aria-pressed="false" lang="ko">한국어</button>
       </div>
       <button class="icon-btn" type="button" id="theme-toggle" aria-pressed="false" data-i18n-aria-label="header.themeToggle" data-i18n-title="header.themeToggle">
         <svg class="icon icon-lg theme-icon-light" aria-hidden="true"><use href="#i-moon"/></svg>

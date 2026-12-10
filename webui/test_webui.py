@@ -562,7 +562,7 @@ def test_cross_platform_and_i18n_audit() -> None:
         txt = p.read_text(encoding="utf-8")
         assert not forbidden.search(txt), f"Forbidden dev-round label in {p}: {forbidden.findall(txt)}"
 
-    # 4. JS syntax check + strict JA/EN i18n parity via Node (if available)
+    # 4. JS syntax check + strict 4-way (JA/EN/ZH/KO) i18n parity & placeholder audit via Node
     node = shutil.which("node")
     if node:
         for js in ("i18n.js", "api.js", "app.js"):
@@ -573,18 +573,35 @@ def test_cross_platform_and_i18n_audit() -> None:
             "import fs from 'node:fs';"
             "import { pathToFileURL } from 'node:url';"
             "const mod = await import(pathToFileURL(process.argv[1]).href);"
-            "const ja = new Set(Object.keys(mod.DICT.ja));"
-            "const en = new Set(Object.keys(mod.DICT.en));"
-            "const onlyJa = [...ja].filter(k => !en.has(k));"
-            "const onlyEn = [...en].filter(k => !ja.has(k));"
+            "const langs = ['ja', 'en', 'zh', 'ko'];"
+            "const supported = mod.SUPPORTED_LANGS || [];"
+            "const supportedOk = langs.every(l => supported.includes(l)) && supported.length === langs.length;"
+            "const sets = Object.fromEntries(langs.map(l => [l, new Set(Object.keys(mod.DICT[l] || {}))]));"
+            "const base = sets.ja;"
+            "const counts = Object.fromEntries(langs.map(l => [l, sets[l].size]));"
+            "const diff = {};"
+            "const emptyVals = [];"
+            "const placeholderMismatches = [];"
+            "const phOf = s => [...String(s).matchAll(/\\{[a-zA-Z0-9_]+\\}/g)].map(m => m[0]).sort().join(',');"
+            "for (const l of langs) {"
+            "  const missing = [...base].filter(k => !sets[l].has(k));"
+            "  const extra = [...sets[l]].filter(k => !base.has(k));"
+            "  if (missing.length || extra.length) diff[l] = { missing, extra };"
+            "  for (const [k, v] of Object.entries(mod.DICT[l] || {})) {"
+            "    if (typeof v !== 'string' || v.trim().length === 0) emptyVals.push(`${l}:${k}`);"
+            "    if (l !== 'ja' && base.has(k) && phOf(v) !== phOf(mod.DICT.ja[k])) {"
+            "      placeholderMismatches.push({ lang: l, key: k, ja: phOf(mod.DICT.ja[k]), got: phOf(v) });"
+            "    }"
+            "  }"
+            "}"
             "const html = fs.readFileSync(process.argv[2], 'utf8');"
             "const app = fs.readFileSync(process.argv[3], 'utf8');"
             "const htmlKeys = [...html.matchAll(/data-i18n(?:-[a-z-]+)?=\"([^\"]+)\"/g)].map(m => m[1]);"
             "const appKeys = [...app.matchAll(/\\bt\\(\"([a-z0-9._-]+)\"/g)].map(m => m[1]);"
-            "const missingHtml = [...new Set(htmlKeys)].filter(k => !ja.has(k) || !en.has(k));"
-            "const missingApp = [...new Set(appKeys)].filter(k => !ja.has(k) || !en.has(k));"
-            "console.log(JSON.stringify({ja: ja.size, en: en.size, onlyJa, onlyEn, missingHtml, missingApp}));"
-            "if (onlyJa.length || onlyEn.length || missingHtml.length || missingApp.length) process.exit(1);"
+            "const missingHtml = [...new Set(htmlKeys)].filter(k => langs.some(l => !sets[l].has(k)));"
+            "const missingApp = [...new Set(appKeys)].filter(k => langs.some(l => !sets[l].has(k)));"
+            "console.log(JSON.stringify({supportedOk, counts, diff, emptyVals, placeholderMismatches, missingHtml, missingApp}));"
+            "if (!supportedOk || Object.keys(diff).length || emptyVals.length || placeholderMismatches.length || missingHtml.length || missingApp.length) process.exit(1);"
         )
         ir = subprocess.run(
             [

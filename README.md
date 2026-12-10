@@ -108,7 +108,7 @@ flowchart LR
 
 ---
 
-## WebUI (Windows & Linux, English / Japanese)
+## WebUI (Windows & Linux, English / 日本語 / 简体中文 / 한국어)
 
 Built-in browser workbench with automatic modality/format detection (`GGUF`, `Safetensors`, `MLX`, `PyTorch`, `NPZ`, `diffusers` pipelines, `Diffusion LM`, `3DGS .ply/.vgs`), Degradation Tolerance Levels (`0–4`), full advanced parameter controls, live SSE progress & cancellation, and Zero-TCB Rust certificate inspection.
 
@@ -196,6 +196,26 @@ docker run --rm -v "$(pwd)/why3:/work" verifopt-why3:latest prove -P z3 -a split
 ```
 
 Result: **`1,917 / 1,917` theorem VCs + `140 / 140` audit VCs = `2,057 / 2,057 Valid` (`0` axioms)**.
+
+---
+
+## References
+
+- **Orthogonal Rotation & Outlier Smoothing**
+  - Z. Liu et al., *SpinQuant: LLM Quantization with Learned Rotations* (2024).
+  - S. Ashkboos et al., *QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs* (2024).
+  - G. Xiao et al., *SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models* (2022).
+- **Hessian Error-Feedback Quantization**
+  - A. Tseng et al., *QuIP#: Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks* (2024).
+  - E. Frantar et al., *GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers* (2022).
+- **Formal Verification & Inference Runtimes**
+  - J.-C. Filliâtre and A. Paskevich, *Why3 — Where Programs Meet Provers* (ESOP 2013).
+  - L. de Moura and N. Bjørner, *Z3: An Efficient SMT Solver* (TACAS 2008).
+  - G. Gerganov et al., *llama.cpp & GGUF* (`ggml-org/llama.cpp`).
+- **3D Gaussian Splatting, Composed Formats & Evaluated Models**
+  - B. Kerbl et al., *3D Gaussian Splatting for Real-Time Radiance Field Rendering* (SIGGRAPH 2023).
+  - Niantic Spatial, *SPZ v4 Compressed 3D Gaussian Splat Format* (`nianticlabs/spz`).
+  - Evaluated model families: Liquid AI (`LFM2` / `LFM3`), Unsloth (`Q4_K_M`), OpenMOSS (`MOSS-Image`), Rhine AI (`basil-1b`), and Stability AI (`SD-Turbo`).
 
 ---
 
