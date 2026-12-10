@@ -22,7 +22,7 @@ VerifOpt optimizes model weights and spatial representations **without changing 
   - **Already-quantized LLMs (Composable)**: Automatic `--preserve-codes` `Q8_K` denoise — **0 weight codes modified**, **0% size increase**, measurable accuracy improvement.
   - **3DGS (`.ply`)**: GPU quaternion double-cover canonicalization ($R(-q)=R(q)$) + 3D Morton (Z-order) spatial sorting — **PSNR $\infty$ dB** with **-97.7% neighbor step distance** for cache locality.
 - **Higher Accuracy & Faster Inference Than Standard Quantization (`Levels 1–4`)**:
-  - Outperforms standard Q4 and Unsloth baselines in **4-Domain OOD KLD (-49% to -63%)**, **WT2 KLD (-60% to -67%)**, and **unmodified `llama.cpp` throughput (`pp512` up to +18.4%, `tg128` up to +8.3%)**.
+  - Outperforms standard Q4 and Unsloth baselines in **4-Domain OOD KLD (-49% to -63%)**, **WT2 KLD (-60% to -67%)**, and **unmodified `llama.cpp` throughput (`pp512` up to +18.4%, `tg128` up to +6.7%)**.
   - **KV-Cache Quantization Resilience**: Under `Q8_0` KV (-46.9% KV VRAM), KLD drift is `+0.00004` to `+0.00037`; even under `Q4_0` KV (-71.9% KV VRAM), VerifOpt beats baseline `F16` KV by **-40% lower KLD**.
 - **Modality-Agnostic & Universal Formats**:
   - Single unified engine & strict IEEE-754 kernel ABI (`tools/verifopt_cuda.cu` + bit-exact PyTorch fallback) serving **LLMs** (`GGUF`, `Safetensors` single/sharded, `MLX`, `PyTorch`, `NPZ`), **Diffusion Image pipelines** (`MOSS-Image`, `FLUX`, `SD3`, `SD-Turbo`, DiT/UNet), **Diffusion LMs** (looped AdaLN transformers such as `basil_duodit`, LLaDA, Dream), and **3D Gaussian Splatting** (`.ply` / `.vgs`).
