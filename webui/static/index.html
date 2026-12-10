@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="ja" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="VerifOpt: Why3 で検証済みの LLM・Diffusion・3DGS 重み最適化と Rust Zero-TCB 検証を行うローカル ワークベンチ。">
+<title>VerifOpt 形式検証ワークベンチ</title>
+<script>
+/* Theme + language before first paint: stored choice first, then the OS preference. */
+(function () {
+  try {
+    var d = document.documentElement;
+    var saved = localStorage.getItem("verifopt_theme");
+    var dark = saved ? saved === "dark" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+    d.dataset.theme = dark ? "dark" : "light";
+    d.lang = localStorage.getItem("verifopt_lang") === "en" ? "en" : "ja";
+  } catch (e) { /* storage unavailable: keep defaults */ }
+})();
+</script>
+<link rel="stylesheet" href="/static/styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='1' y='1' width='26' height='26' rx='6' fill='%2316181B'/%3E%3Cpath d='M8 11l6 9.5L20 11' fill='none' stroke='%23fff' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+</head>
+<body>
+
+<svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="i-folder" viewBox="0 0 16 16"><path d="M1.75 4.25a1.5 1.5 0 0 1 1.5-1.5h3l1.5 1.75h5a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5h-9.5a1.5 1.5 0 0 1-1.5-1.5z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 16 16"><path d="M4.25 1.75h4.5l3 3v8a1.5 1.5 0 0 1-1.5 1.5h-6a1.5 1.5 0 0 1-1.5-1.5v-9.5a1.5 1.5 0 0 1 1.5-1.5z"/><path d="M8.75 1.75v3h3"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 16 16"><path d="M1.75 5V3.25a1.5 1.5 0 0 1 1.5-1.5H5M11 1.75h1.75a1.5 1.5 0 0 1 1.5 1.5V5M14.25 11v1.75a1.5 1.5 0 0 1-1.5 1.5H11M5 14.25H3.25a1.5 1.5 0 0 1-1.5-1.5V11M4.5 8h7"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 16 16"><path d="M6 3.5 10.5 8 6 12.5"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 16 16"><path d="M8 13V3M3.75 7.25 8 3l4.25 4.25"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.75" y="5.75" width="8.5" height="8.5" rx="1.5"/><path d="M10.25 5.75v-2.5a1.5 1.5 0 0 0-1.5-1.5h-5.5a1.5 1.5 0 0 0-1.5 1.5v5.5a1.5 1.5 0 0 0 1.5 1.5h2.5"/></symbol>
+    <symbol id="i-check" viewBox="0 0 16 16"><path d="M3 8.5 6.5 12 13 4.5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 16 16"><path d="m3.5 3.5 9 9M12.5 3.5l-9 9"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 2.25 14.5 13.5h-13zM8 6.5v3.25M8 11.6v.01"/></symbol>
+    <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.25"/><path d="M8 7.25v3.5M8 5.1v.01"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.75"/><path d="M8 1.5V3M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.05 1.05M11.55 11.55l1.05 1.05M3.4 12.6l1.05-1.05M11.55 4.45l1.05-1.05"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 16 16"><path d="M13.5 9.5a5.75 5.75 0 1 1-7-7 4.5 4.5 0 0 0 7 7z"/></symbol>
+    <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.25v8M4.5 7 8 10.5 11.5 7M2.75 13.75h10.5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 16 16"><path d="M4.75 3.25v9.5l8-4.75z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 16 16"><rect x="3.75" y="3.75" width="8.5" height="8.5" rx="1"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 16 16"><path d="m8 1.75 5.25 2v4.1c0 3-2.1 5.2-5.25 6.4-3.15-1.2-5.25-3.4-5.25-6.4v-4.1z"/><path d="m5.75 8 1.6 1.6 2.9-3.1"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 16 16"><rect x="1.75" y="9" width="12.5" height="4.5" rx="1.25"/><path d="m3 9 1.6-5.2a1.5 1.5 0 0 1 1.43-1.05h3.94a1.5 1.5 0 0 1 1.43 1.05L13 9M11.25 11.25v.01"/></symbol>
+    <symbol id="i-home" viewBox="0 0 16 16"><path d="M2.25 7.5 8 2.5l5.75 5v5.25a1 1 0 0 1-1 1h-9.5a1 1 0 0 1-1-1z"/><path d="M6.5 13.75v-4h3v4"/></symbol>
+    <symbol id="i-reset" viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.75-4M2.25 2.25v3h3"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 16 16"><path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6"/><circle cx="10" cy="4.5" r="1.5"/><circle cx="6" cy="11.5" r="1.5"/></symbol>
+    <symbol id="i-list" viewBox="0 0 16 16"><path d="M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4v.01M2.5 8v.01M2.5 12v.01"/></symbol>
+  </defs>
+</svg>
+
+<a class="skip-link" href="#main" data-i18n="a11y.skip"></a>
+
+<header class="topbar">
+  <div class="container topbar-inner">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
+        <rect class="brand-mark-bg" x="1" y="1" width="26" height="26" rx="6"/>
+        <path class="brand-mark-rule" d="M7 7.25h14M7 5.75v3M14 5.75v3M21 5.75v3"/>
+        <path class="brand-mark-v" d="M8 11.5l6 9.5 6-9.5"/>
+      </svg>
+      <span class="brand-name">VerifOpt</span>
+      <span class="badge badge-neutral" id="champion-badge" data-i18n-title="header.championTitle">
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-shield"/></svg>
+        <span id="champion-label">VerifOpt v1.0</span>
+      </span>
+    </div>
+
+    <nav class="tabs" role="tablist" data-i18n-aria-label="nav.label">
+      <button class="tab" role="tab" id="tab-optimize" data-tab="optimize" aria-controls="view-optimize" aria-selected="true">
+        <svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span data-i18n="nav.optimize"></span>
+      </button>
+      <button class="tab" role="tab" id="tab-verify" data-tab="verify" aria-controls="view-verify" aria-selected="false" tabindex="-1">
+        <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span data-i18n="nav.verify"></span>
+      </button>
+      <button class="tab" role="tab" id="tab-history" data-tab="history" aria-controls="view-history" aria-selected="false" tabindex="-1">
+        <svg class="icon" aria-hidden="true"><use href="#i-list"/></svg><span data-i18n="nav.history"></span>
+        <span class="count num" id="history-count">0</span>
+      </button>
+    </nav>
+
+    <div class="topbar-controls">
+      <div class="seg seg-sm" role="radiogroup" data-i18n-aria-label="header.langLabel">
+        <label><input type="radio" name="lang" value="ja"><span lang="ja">日本語</span></label>
+        <label><input type="radio" name="lang" value="en"><span lang="en">EN</span></label>
+      </div>
+      <button class="icon-btn" type="button" id="theme-toggle" aria-pressed="false" data-i18n-aria-label="header.themeToggle" data-i18n-title="header.themeToggle">
+        <svg class="icon icon-lg theme-icon-light" aria-hidden="true"><use href="#i-moon"/></svg>
+        <svg class="icon icon-lg theme-icon-dark" aria-hidden="true"><use href="#i-sun"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div class="telemetry">
+  <dl class="container tele" id="telemetry" data-i18n-aria-label="tele.label"></dl>
+</div>
+
+<main id="main" class="container" tabindex="-1">
+
+  <!-- ===================== OPTIMIZE ===================== -->
+  <section class="view" id="view-optimize" role="tabpanel" aria-labelledby="tab-optimize">
+    <header class="view-head">
+      <h1 data-i18n="opt.title"></h1>
+      <p data-i18n="opt.desc"></p>
+    </header>
+
+    <section class="step" id="step-1" aria-labelledby="s1-title">
+      <div class="step-rail"><span class="step-num num" aria-hidden="true">01</span></div>
+      <div class="step-body">
+        <header class="step-head">
+          <h2 id="s1-title" data-i18n="s1.title"></h2>
+          <p data-i18n="s1.desc"></p>
+        </header>
+        <div class="panel">
+          <div class="panel-section dropzone" id="src-drop">
+            <label class="field-label" for="src-path" data-i18n="s1.pathLabel"></label>
+            <div class="path-row">
+              <input class="input mono" id="src-path" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" data-i18n-placeholder="s1.pathPlaceholder" aria-describedby="src-drop-hint">
+              <button class="btn" type="button" id="src-browse" data-browse-target="src-path" data-browse-mode="model">
+                <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="common.browse"></span>
+              </button>
+              <button class="btn" type="button" id="src-inspect">
+                <svg class="icon" aria-hidden="true"><use href="#i-scan"/></svg><span data-i18n="s1.inspect"></span>
+              </button>
+            </div>
+            <p class="hint" id="src-drop-hint" data-i18n="s1.dropHint"></p>
+            <div class="quick" id="src-quick" hidden>
+              <span class="quick-label" id="src-quick-label" data-i18n="s1.quickLabel"></span>
+              <div class="chip-row" id="src-shortcuts" role="group" aria-labelledby="src-quick-label"></div>
+            </div>
+            <div id="inspect-status" role="status"></div>
+          </div>
+          <div id="inspector"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="step" id="step-2" aria-labelledby="s2-title">
+      <div class="step-rail"><span class="step-num num" aria-hidden="true">02</span></div>
+      <div class="step-body">
+        <header class="step-head">
+          <h2 id="s2-title" data-i18n="s2.title"></h2>
+          <p data-i18n="s2.desc"></p>
+        </header>
+        <div class="level-grid" id="level-grid" role="radiogroup" aria-labelledby="s2-title"></div>
+        <div id="level-note"></div>
+      </div>
+    </section>
+
+    <section class="step" id="step-3" aria-labelledby="s3-title">
+      <div class="step-rail"><span class="step-num num" aria-hidden="true">03</span></div>
+      <div class="step-body">
+        <header class="step-head">
+          <h2 id="s3-title" data-i18n="s3.title"></h2>
+          <p data-i18n="s3.desc"></p>
+        </header>
+
+        <div class="panel">
+          <div class="panel-section">
+            <label class="field-label" for="out-path" data-i18n="s3.outLabel"></label>
+            <div class="path-row">
+              <input class="input mono" id="out-path" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" data-i18n-placeholder="s3.outPlaceholder" aria-describedby="out-hint">
+              <button class="btn" type="button" id="out-browse" data-browse-target="out-path" data-browse-mode="folder">
+                <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="s3.outBrowse"></span>
+              </button>
+              <button class="btn" type="button" id="out-reset">
+                <svg class="icon" aria-hidden="true"><use href="#i-reset"/></svg><span data-i18n="s3.outReset"></span>
+              </button>
+            </div>
+            <p class="hint" id="out-hint" aria-live="polite"></p>
+            <div class="field-grid storage-row">
+              <div class="field" data-field="storage_mode">
+                <label class="field-label" for="f-storage_mode"><span data-i18n="p.storage_mode.label"></span><code>storage_mode</code></label>
+                <select class="input" id="f-storage_mode">
+                  <option value="auto" data-i18n="p.storage_mode.opt.auto"></option>
+                  <option value="packed" data-i18n="p.storage_mode.opt.packed"></option>
+                  <option value="compat" data-i18n="p.storage_mode.opt.compat"></option>
+                  <option value="vgs" data-i18n="p.storage_mode.opt.vgs"></option>
+                  <option value="ply" data-i18n="p.storage_mode.opt.ply"></option>
+                </select>
+                <p class="hint" data-i18n="p.storage_mode.hint"></p>
+              </div>
+            </div>
+          </div>
+
+          <details class="adv" id="adv">
+            <summary class="adv-summary">
+              <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+              <span class="adv-title" data-i18n="adv.title"></span>
+              <span class="badge badge-neutral num" id="adv-count"></span>
+            </summary>
+            <div class="adv-body">
+              <div class="adv-actions">
+                <p class="hint" data-i18n="adv.desc"></p>
+                <button class="btn btn-sm" type="button" id="adv-reset">
+                  <svg class="icon icon-sm" aria-hidden="true"><use href="#i-reset"/></svg><span data-i18n="adv.reset"></span>
+                </button>
+              </div>
+
+              <fieldset class="adv-group">
+                <legend data-i18n="adv.g1"></legend>
+                <div class="field-grid">
+                  <div class="field field-wide" data-field="target_bpw">
+                    <div class="field-head">
+                      <label class="field-label" for="f-target_bpw"><span data-i18n="p.target_bpw.label"></span><code>target_bpw</code></label>
+                      <label class="switch"><input type="checkbox" id="f-target_bpw_auto"><span class="switch-track" aria-hidden="true"></span><span data-i18n="common.auto"></span></label>
+                    </div>
+                    <div class="slider-row">
+                      <input class="range" type="range" id="f-target_bpw_range" min="3" max="8.5" step="0.05" data-i18n-aria-label="p.target_bpw.label">
+                      <input class="input num input-narrow" type="number" id="f-target_bpw" min="3" max="8.5" step="0.05" inputmode="decimal">
+                      <span class="unit">bpw</span>
+                    </div>
+                    <p class="hint" data-i18n="p.target_bpw.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="max_spectral_bound">
+                    <label class="field-label" for="f-max_spectral_bound"><span data-i18n="p.max_spectral_bound.label"></span><code>max_spectral_bound</code></label>
+                    <input class="input num" type="number" id="f-max_spectral_bound" min="0" step="0.01" inputmode="decimal">
+                    <p class="hint" data-i18n="p.max_spectral_bound.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="speed_gain_pct">
+                    <label class="field-label" for="f-speed_gain_pct"><span data-i18n="p.speed_gain_pct.label"></span><code>speed_gain_pct</code></label>
+                    <input class="input num" type="number" id="f-speed_gain_pct" min="0" max="100" step="0.5" inputmode="decimal">
+                    <p class="hint" data-i18n="p.speed_gain_pct.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="pp_weight">
+                    <label class="field-label" for="f-pp_weight"><span data-i18n="p.pp_weight.label"></span><code>pp_weight</code></label>
+                    <input class="input num" type="number" id="f-pp_weight" min="0" max="1" step="0.05" inputmode="decimal">
+                    <p class="hint" data-i18n="p.pp_weight.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="speed_mode">
+                    <label class="field-label" for="f-speed_mode"><span data-i18n="p.speed_mode.label"></span><code>speed_mode</code></label>
+                    <select class="input" id="f-speed_mode">
+                      <option value="" data-i18n="common.autoLevel"></option>
+                      <option value="accuracy">accuracy</option>
+                      <option value="balanced">balanced</option>
+                      <option value="speed_balanced">speed_balanced</option>
+                      <option value="fast">fast</option>
+                      <option value="turbo">turbo</option>
+                      <option value="ultra">ultra</option>
+                    </select>
+                    <p class="hint" data-i18n="p.speed_mode.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="emb_min_bpw">
+                    <label class="field-label" for="f-emb_min_bpw"><span data-i18n="p.emb_min_bpw.label"></span><code>emb_min_bpw</code></label>
+                    <input class="input num" type="number" id="f-emb_min_bpw" min="3" max="16" step="0.05" inputmode="decimal">
+                    <p class="hint" data-i18n="p.emb_min_bpw.hint"></p>
+                  </div>
+                </div>
+              </fieldset>
+
+              <fieldset class="adv-group">
+                <legend data-i18n="adv.g2"></legend>
+                <div class="field-grid">
+                  <div class="field field-wide" data-field="calib_mode">
+                    <label class="field-label" for="f-calib_mode"><span data-i18n="p.calib_mode.label"></span><code>calib_mode</code></label>
+                    <select class="input" id="f-calib_mode" aria-describedby="calib-mode-hint">
+                      <option value="fair_intrinsic" data-i18n="p.calib_mode.opt.fair_intrinsic"></option>
+                      <option value="fair_balanced" data-i18n="p.calib_mode.opt.fair_balanced"></option>
+                      <option value="data_free" data-i18n="p.calib_mode.opt.data_free"></option>
+                      <option value="file" data-i18n="p.calib_mode.opt.file"></option>
+                    </select>
+                    <p class="hint" id="calib-mode-hint"></p>
+                  </div>
+
+                  <div class="field field-wide" data-field="calib_file" id="calib-file-field" hidden>
+                    <label class="field-label" for="f-calib_file"><span data-i18n="p.calib_file.label"></span><code>calib_file</code></label>
+                    <div class="path-row">
+                      <input class="input mono" id="f-calib_file" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="p.calib_file.placeholder">
+                      <button class="btn" type="button" data-browse-target="f-calib_file" data-browse-mode="calib">
+                        <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="common.browse"></span>
+                      </button>
+                    </div>
+                    <p class="hint" data-i18n="p.calib_file.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="fair_kappa_max">
+                    <label class="field-label" for="f-fair_kappa_max"><span data-i18n="p.fair_kappa_max.label"></span><code>fair_kappa_max</code></label>
+                    <input class="input num" type="number" id="f-fair_kappa_max" min="1" step="50" inputmode="decimal">
+                    <p class="hint" data-i18n="p.fair_kappa_max.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="fair_fisher_floor">
+                    <label class="field-label" for="f-fair_fisher_floor"><span data-i18n="p.fair_fisher_floor.label"></span><code>fair_fisher_floor</code></label>
+                    <input class="input num" type="number" id="f-fair_fisher_floor" min="0.01" max="1" step="0.01" inputmode="decimal">
+                    <p class="hint" data-i18n="p.fair_fisher_floor.hint"></p>
+                  </div>
+                </div>
+
+                <details class="subdetails" id="seq-tuning">
+                  <summary><svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg><span data-i18n="adv.seqTuning"></span></summary>
+                  <div class="field-grid">
+                    <div class="field" data-field="n_calib_seqs">
+                      <label class="field-label" for="f-n_calib_seqs"><span data-i18n="p.n_calib_seqs.label"></span><code>n_calib_seqs</code></label>
+                      <input class="input num" type="number" id="f-n_calib_seqs" min="1" step="1" inputmode="numeric">
+                      <p class="hint" data-i18n="p.n_calib_seqs.hint"></p>
+                    </div>
+                    <div class="field" data-field="n_fisher_seqs">
+                      <label class="field-label" for="f-n_fisher_seqs"><span data-i18n="p.n_fisher_seqs.label"></span><code>n_fisher_seqs</code></label>
+                      <input class="input num" type="number" id="f-n_fisher_seqs" min="1" step="1" inputmode="numeric">
+                      <p class="hint" data-i18n="p.n_fisher_seqs.hint"></p>
+                    </div>
+                    <div class="field" data-field="n_val_seqs">
+                      <label class="field-label" for="f-n_val_seqs"><span data-i18n="p.n_val_seqs.label"></span><code>n_val_seqs</code></label>
+                      <input class="input num" type="number" id="f-n_val_seqs" min="1" step="1" inputmode="numeric">
+                      <p class="hint" data-i18n="p.n_val_seqs.hint"></p>
+                    </div>
+                    <div class="field" data-field="seq_len">
+                      <label class="field-label" for="f-seq_len"><span data-i18n="p.seq_len.label"></span><code>seq_len</code></label>
+                      <input class="input num" type="number" id="f-seq_len" min="8" step="8" inputmode="numeric">
+                      <p class="hint" data-i18n="p.seq_len.hint"></p>
+                    </div>
+                  </div>
+                </details>
+              </fieldset>
+
+              <fieldset class="adv-group">
+                <legend data-i18n="adv.g3"></legend>
+                <div class="field-grid">
+                  <div class="field" data-field="enable_vo_cayley">
+                    <label class="switch switch-block"><input type="checkbox" id="f-enable_vo_cayley"><span class="switch-track" aria-hidden="true"></span><span class="switch-text"><span data-i18n="p.enable_vo_cayley.label"></span><code>enable_vo_cayley</code></span></label>
+                    <p class="hint" data-i18n="p.enable_vo_cayley.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="enable_block_cayley">
+                    <span class="field-label" id="l-enable_block_cayley"><span data-i18n="p.enable_block_cayley.label"></span><code>enable_block_cayley</code></span>
+                    <div class="seg" role="radiogroup" aria-labelledby="l-enable_block_cayley">
+                      <label><input type="radio" name="f-enable_block_cayley" value="auto"><span data-i18n="common.auto"></span></label>
+                      <label><input type="radio" name="f-enable_block_cayley" value="on"><span data-i18n="common.on"></span></label>
+                      <label><input type="radio" name="f-enable_block_cayley" value="off"><span data-i18n="common.off"></span></label>
+                    </div>
+                    <p class="hint" data-i18n="p.enable_block_cayley.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="preserve_codes">
+                    <span class="field-label" id="l-preserve_codes"><span data-i18n="p.preserve_codes.label"></span><code>preserve_codes</code></span>
+                    <div class="seg" role="radiogroup" aria-labelledby="l-preserve_codes">
+                      <label><input type="radio" name="f-preserve_codes" value="auto"><span data-i18n="common.auto"></span></label>
+                      <label><input type="radio" name="f-preserve_codes" value="on"><span data-i18n="common.on"></span></label>
+                      <label><input type="radio" name="f-preserve_codes" value="off"><span data-i18n="common.off"></span></label>
+                    </div>
+                    <p class="hint" data-i18n="p.preserve_codes.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="use_cuda_fused">
+                    <label class="switch switch-block"><input type="checkbox" id="f-use_cuda_fused"><span class="switch-track" aria-hidden="true"></span><span class="switch-text"><span data-i18n="p.use_cuda_fused.label"></span><code>use_cuda_fused</code></span></label>
+                    <p class="hint" data-i18n="p.use_cuda_fused.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="enable_e2e_polish">
+                    <label class="switch switch-block"><input type="checkbox" id="f-enable_e2e_polish"><span class="switch-track" aria-hidden="true"></span><span class="switch-text"><span data-i18n="p.enable_e2e_polish.label"></span><code>enable_e2e_polish</code></span></label>
+                    <p class="hint" data-i18n="p.enable_e2e_polish.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="e2e_polish_steps">
+                    <label class="field-label" for="f-e2e_polish_steps"><span data-i18n="p.e2e_polish_steps.label"></span><code>e2e_polish_steps</code></label>
+                    <input class="input num" type="number" id="f-e2e_polish_steps" min="0" max="64" step="1" inputmode="numeric">
+                    <p class="hint" data-i18n="p.e2e_polish_steps.hint"></p>
+                  </div>
+                </div>
+
+                <div class="experimental">
+                  <p class="hint"><span class="badge badge-warn"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-alert"/></svg><span data-i18n="adv.experimental"></span></span> <span data-i18n="adv.experimentalDesc"></span></p>
+                  <div class="field-grid">
+                    <div class="field" data-field="enable_sibling_comp">
+                      <label class="switch switch-block"><input type="checkbox" id="f-enable_sibling_comp"><span class="switch-track" aria-hidden="true"></span><span class="switch-text"><span data-i18n="p.enable_sibling_comp.label"></span><code>enable_sibling_comp</code></span></label>
+                      <p class="hint" data-i18n="p.enable_sibling_comp.hint"></p>
+                    </div>
+                    <div class="field" data-field="enable_quad_perm">
+                      <label class="switch switch-block"><input type="checkbox" id="f-enable_quad_perm"><span class="switch-track" aria-hidden="true"></span><span class="switch-text"><span data-i18n="p.enable_quad_perm.label"></span><code>enable_quad_perm</code></span></label>
+                      <p class="hint" data-i18n="p.enable_quad_perm.hint"></p>
+                    </div>
+                  </div>
+                </div>
+              </fieldset>
+
+              <fieldset class="adv-group">
+                <legend data-i18n="adv.g4"></legend>
+                <div class="field-grid">
+                  <div class="field field-wide" data-field="verify_mode">
+                    <span class="field-label" id="l-verify_mode"><span data-i18n="p.verify_mode.label"></span><code>verify_mode</code></span>
+                    <div class="seg" role="radiogroup" aria-labelledby="l-verify_mode">
+                      <label><input type="radio" name="f-verify_mode" value="rust_strict"><span data-i18n="p.verify_mode.opt.rust_strict"></span></label>
+                      <label><input type="radio" name="f-verify_mode" value="fast"><span data-i18n="p.verify_mode.opt.fast"></span></label>
+                      <label><input type="radio" name="f-verify_mode" value="off"><span data-i18n="p.verify_mode.opt.off"></span></label>
+                    </div>
+                    <p class="hint" id="verify-mode-hint"></p>
+                  </div>
+
+                  <div class="field field-wide" data-field="candidate_qtypes">
+                    <div class="field-head">
+                      <span class="field-label" id="l-candidate_qtypes"><span data-i18n="p.candidate_qtypes.label"></span><code>candidate_qtypes</code></span>
+                      <label class="switch"><input type="checkbox" id="f-candidate_qtypes_auto"><span class="switch-track" aria-hidden="true"></span><span data-i18n="common.auto"></span></label>
+                    </div>
+                    <div class="chip-row" id="f-candidate_qtypes" role="group" aria-labelledby="l-candidate_qtypes"></div>
+                    <p class="hint" data-i18n="p.candidate_qtypes.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="alignment">
+                    <label class="field-label" for="f-alignment"><span data-i18n="p.alignment.label"></span><code>alignment</code></label>
+                    <select class="input num" id="f-alignment">
+                      <option value="32">32</option>
+                      <option value="64">64</option>
+                      <option value="128">128</option>
+                      <option value="256">256</option>
+                      <option value="512">512</option>
+                      <option value="1024">1024</option>
+                      <option value="2048">2048</option>
+                      <option value="4096">4096</option>
+                    </select>
+                    <p class="hint" data-i18n="p.alignment.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="seed">
+                    <label class="field-label" for="f-seed"><span data-i18n="p.seed.label"></span><code>seed</code></label>
+                    <input class="input num" type="number" id="f-seed" step="1" inputmode="numeric">
+                    <p class="hint" data-i18n="p.seed.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="spec_out">
+                    <label class="field-label" for="f-spec_out"><span data-i18n="p.spec_out.label"></span><code>spec_out</code></label>
+                    <input class="input mono" id="f-spec_out" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="common.optionalPath">
+                    <p class="hint" data-i18n="p.spec_out.hint"></p>
+                  </div>
+
+                  <div class="field" data-field="json_out">
+                    <label class="field-label" for="f-json_out"><span data-i18n="p.json_out.label"></span><code>json_out</code></label>
+                    <input class="input mono" id="f-json_out" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="common.optionalPath">
+                    <p class="hint" data-i18n="p.json_out.hint"></p>
+                  </div>
+                </div>
+              </fieldset>
+            </div>
+          </details>
+
+          <div class="panel-section cli">
+            <div class="cli-head">
+              <h3 class="cli-title" id="cli-title" data-i18n="cli.title"></h3>
+              <button class="btn btn-sm" type="button" id="cli-copy">
+                <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"/></svg><span data-i18n="common.copy"></span>
+              </button>
+            </div>
+            <pre class="code" id="cli-preview" tabindex="0" aria-labelledby="cli-title"></pre>
+            <div id="cli-notes"></div>
+          </div>
+        </div>
+
+        <div class="run-row">
+          <button class="btn btn-primary btn-lg" type="button" id="run-btn">
+            <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="run.button"></span>
+          </button>
+          <p class="hint" id="run-hint" role="status"></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="step" id="step-4" aria-labelledby="s4-title">
+      <div class="step-rail"><span class="step-num num" aria-hidden="true">04</span></div>
+      <div class="step-body">
+        <header class="step-head">
+          <h2 id="s4-title" data-i18n="s4.title"></h2>
+          <p data-i18n="s4.desc"></p>
+        </header>
+        <div id="monitor"></div>
+        <div id="certificate"></div>
+      </div>
+    </section>
+  </section>
+
+  <!-- ===================== VERIFY ===================== -->
+  <section class="view" id="view-verify" role="tabpanel" aria-labelledby="tab-verify" hidden>
+    <header class="view-head">
+      <h1 data-i18n="v.title"></h1>
+      <p data-i18n="v.desc"></p>
+    </header>
+    <form class="panel" id="verify-form" novalidate>
+      <div class="panel-section">
+        <div class="field-grid">
+          <div class="field">
+            <label class="field-label" for="v-src"><span data-i18n="v.src"></span><code>src_path</code></label>
+            <div class="path-row">
+              <input class="input mono" id="v-src" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="v.srcPlaceholder">
+              <button class="btn" type="button" data-browse-target="v-src" data-browse-mode="model">
+                <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="common.browse"></span>
+              </button>
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="v-dst"><span data-i18n="v.dst"></span><code>dst_path</code></label>
+            <div class="path-row">
+              <input class="input mono" id="v-dst" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="v.dstPlaceholder">
+              <button class="btn" type="button" data-browse-target="v-dst" data-browse-mode="model">
+                <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="common.browse"></span>
+              </button>
+            </div>
+          </div>
+          <div class="field field-wide">
+            <span class="field-label" id="l-v-mode"><span data-i18n="v.mode"></span><code>mode</code></span>
+            <div class="seg" role="radiogroup" aria-labelledby="l-v-mode">
+              <label><input type="radio" name="v-mode" value="auto" checked><span>auto</span></label>
+              <label><input type="radio" name="v-mode" value="disk-exact"><span>disk-exact</span></label>
+              <label><input type="radio" name="v-mode" value="disk-quant"><span>disk-quant</span></label>
+            </div>
+            <p class="hint" id="v-mode-hint"></p>
+          </div>
+        </div>
+      </div>
+
+      <details class="adv" id="v-options">
+        <summary class="adv-summary">
+          <svg class="icon disclosure" aria-hidden="true"><use href="#i-chevron-right"/></svg>
+          <span class="adv-title" data-i18n="v.options"></span>
+        </summary>
+        <div class="adv-body">
+          <div class="field-grid">
+            <div class="field field-wide">
+              <label class="field-label" for="v-spec"><span data-i18n="v.spec"></span><code>spec_path</code></label>
+              <div class="path-row">
+                <input class="input mono" id="v-spec" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="common.optionalPath">
+                <button class="btn" type="button" data-browse-target="v-spec" data-browse-mode="file">
+                  <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="common.browse"></span>
+                </button>
+              </div>
+              <p class="hint" data-i18n="v.specHint"></p>
+            </div>
+            <div class="field field-wide">
+              <label class="field-label" for="v-vcert"><span data-i18n="v.vcert"></span><code>vcert_path</code></label>
+              <div class="path-row">
+                <input class="input mono" id="v-vcert" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="common.optionalPath">
+                <button class="btn" type="button" data-browse-target="v-vcert" data-browse-mode="file">
+                  <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="common.browse"></span>
+                </button>
+              </div>
+              <p class="hint" data-i18n="v.vcertHint"></p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="v-threads"><span data-i18n="v.threads"></span><code>threads</code></label>
+              <input class="input num" type="number" id="v-threads" min="1" max="512" step="1" value="16" inputmode="numeric">
+              <p class="hint" data-i18n="v.threadsHint"></p>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="panel-section run-row">
+        <button class="btn btn-primary btn-lg" type="submit" id="v-run">
+          <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span data-i18n="v.run"></span>
+        </button>
+        <p class="hint" id="v-hint" role="status"></p>
+      </div>
+    </form>
+    <div id="verify-result"></div>
+  </section>
+
+  <!-- ===================== HISTORY ===================== -->
+  <section class="view" id="view-history" role="tabpanel" aria-labelledby="tab-history" hidden>
+    <header class="view-head view-head-row">
+      <div>
+        <h1 data-i18n="h.title"></h1>
+        <p data-i18n="h.desc"></p>
+      </div>
+      <button class="btn" type="button" id="history-refresh">
+        <svg class="icon" aria-hidden="true"><use href="#i-reset"/></svg><span data-i18n="h.refresh"></span>
+      </button>
+    </header>
+    <div id="history-body"></div>
+    <div id="history-cert"></div>
+  </section>
+</main>
+
+<footer class="footer container">
+  <span data-i18n="footer.note"></span>
+  <span class="footer-meta num" id="footer-sdk"></span>
+</footer>
+
+<!-- ===================== FILE / FOLDER BROWSER ===================== -->
+<dialog class="dialog" id="fb" aria-labelledby="fb-title">
+  <div class="dialog-head">
+    <h2 id="fb-title"></h2>
+    <button class="icon-btn" type="button" id="fb-close" data-i18n-aria-label="common.close" data-i18n-title="common.close">
+      <svg class="icon icon-lg" aria-hidden="true"><use href="#i-x"/></svg>
+    </button>
+  </div>
+  <div class="fb-shortcuts chip-row" id="fb-shortcuts"></div>
+  <div class="fb-toolbar">
+    <button class="icon-btn" type="button" id="fb-up" data-i18n-aria-label="fb.up" data-i18n-title="fb.up">
+      <svg class="icon icon-lg" aria-hidden="true"><use href="#i-arrow-up"/></svg>
+    </button>
+    <nav class="crumbs" id="fb-crumbs" data-i18n-aria-label="fb.crumbs"></nav>
+    <div class="seg seg-sm" id="fb-filter" role="radiogroup" data-i18n-aria-label="fb.filter"></div>
+  </div>
+  <div class="fb-list" id="fb-list"></div>
+  <div class="dialog-foot">
+    <span class="hint" id="fb-hint"></span>
+    <button class="btn" type="button" id="fb-cancel" data-i18n="common.cancel"></button>
+    <button class="btn btn-primary" type="button" id="fb-pick-current" hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span data-i18n="fb.pickCurrent"></span>
+    </button>
+  </div>
+</dialog>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+
+<noscript><p class="noscript">VerifOpt WebUI requires JavaScript. このWebUIの利用には JavaScript が必要です。</p></noscript>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

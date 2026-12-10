@@ -1,0 +1,899 @@
+(* ========================================================================== *)
+(* VerifOpt V3 Codebase Formal Audit & Algorithm Verification in Why3 + Z3    *)
+(* Covers Parametric IEEE-754 (BF16/F16/F32), Joint Po2 Bounds, Incremental   *)
+(* CD, 2D Convex-Hull Heap-MCKP, Streaming Idempotence, and Int63 Overflow-   *)
+(* Free VerifiedReflectionCheckerV3 with Explicit B3/B4/B5/B8 Refutations.    *)
+(* ========================================================================== *)
+
+module VerifOptFloatAudit
+  use int.Int
+
+  predicate valid_exp_max (exp_max: int) = exp_max = 30 \/ exp_max = 254
+  predicate is_zero (exp mant: int) = exp = 0 /\ mant = 0
+  predicate is_subnormal (exp mant: int) = exp = 0 /\ 1 <= mant
+  predicate is_normal (exp exp_max: int) = 1 <= exp /\ exp <= exp_max
+  predicate is_inf_or_nan (exp exp_max: int) = exp = exp_max + 1
+
+  (* Parametric strict normal-or-zero check for BF16(254), F16(30), F32(254) *)
+  let is_strict_normal_or_zero (exp mant exp_max: int) : bool
+    requires { valid_exp_max exp_max /\ 0 <= exp <= exp_max + 1 /\ 0 <= mant }
+    ensures  { result = True <-> (is_normal exp exp_max \/ is_zero exp mant) }
+    ensures  { result = True -> not is_subnormal exp mant /\ not is_inf_or_nan exp exp_max }
+  = if exp = 0 then mant = 0 else exp <= exp_max
+
+  (* Strict unified element-wise IEEE-754 Po2 bit-exact predicate (BF16 / F16 / F32) *)
+  let strict_float_elem_exact (s0 e0 m0 s1 e1 m1 k exp_max: int) : bool
+    requires { valid_exp_max exp_max }
+    requires { 0 <= s0 <= 1 /\ 0 <= e0 <= exp_max + 1 /\ 0 <= m0 }
+    requires { 0 <= s1 <= 1 /\ 0 <= e1 <= exp_max + 1 /\ 0 <= m1 }
+    ensures  { result = True -> not is_subnormal e0 m0 /\ not is_inf_or_nan e0 exp_max /\ not is_inf_or_nan e1 exp_max }
+    ensures  { result = True -> (is_zero e0 m0 -> is_zero e1 m1) }
+    ensures  { result = True -> (is_normal e0 exp_max -> (e1 = e0 + k /\ is_normal e1 exp_max /\ m1 = m0 /\ s1 = s0)) }
+  = if e0 = exp_max + 1 || e1 = exp_max + 1 then false
+    else if e0 = 0 then (m0 = 0 && e1 = 0 && m1 = 0)
+    else (e1 = e0 + k) && (1 <= e1) && (e1 <= exp_max) && (m1 = m0) && (s1 = s0)
+
+  let function min2 (a b: int) : int ensures { result <= a /\ result <= b /\ (result = a \/ result = b) } =
+    if a <= b then a else b
+  let function max2 (a b: int) : int ensures { result >= a /\ result >= b /\ (result = a \/ result = b) } =
+    if a >= b then a else b
+
+  (* Parametric Dual Po2 Safe Interval with Q8_K Lower Bound (Guarantees 0 in [lo, hi]!) *)
+  let safe_dual_po2_interval_v3
+      (mul_lo mul_hi mul_emax div_lo div_hi div_emax k_q8k_lo c_lo c_hi: int) : (int, int)
+    requires { valid_exp_max mul_emax /\ valid_exp_max div_emax }
+    requires { 1 <= mul_lo <= mul_hi <= mul_emax }
+    requires { 1 <= div_lo <= div_hi <= div_emax }
+    requires { k_q8k_lo <= 0 /\ c_lo <= 0 <= c_hi }
+    ensures  { let (lo, hi) = result in
+               lo <= 0 /\ 0 <= hi /\ lo <= hi /\
+               c_lo <= lo /\ k_q8k_lo <= lo /\ hi <= c_hi /\
+               (forall k: int. lo <= k <= hi ->
+                  1 <= mul_lo + k /\ mul_hi + k <= mul_emax /\
+                  1 <= div_lo - k /\ div_hi - k <= div_emax) }
+  = let lo = max2 (max2 (1 - mul_lo) (div_hi - div_emax)) (max2 k_q8k_lo c_lo) in
+    let hi = min2 (min2 (mul_emax - mul_hi) (div_lo - 1)) c_hi in
+    (lo, hi)
+
+  let safe_clamp_po2_shift (lo hi k_req: int) : int
+    requires { lo <= hi }
+    ensures  { lo <= result <= hi }
+    ensures  { (lo <= k_req <= hi) -> result = k_req }
+  = max2 lo (min2 hi k_req)
+end
+
+module IncrementalCDAndHeapMCKPAudit
+  use int.Int
+  use real.RealInfix
+
+  let cd_superblock_accept_step (cur_sb_loss try_sb_loss: real) : real
+    requires { 0.0 <=. cur_sb_loss /\ 0.0 <=. try_sb_loss }
+    ensures  { 0.0 <=. result /\ result <=. cur_sb_loss }
+    ensures  { try_sb_loss <. cur_sb_loss -> result = try_sb_loss }
+    ensures  { not (try_sb_loss <. cur_sb_loss) -> result = cur_sb_loss }
+  = if try_sb_loss <. cur_sb_loss then try_sb_loss else cur_sb_loss
+
+  (* 2D Composite Cost C(lambda) = B + lambda * L > 0 eliminates B14 negative denominator *)
+  let lemma composite_cost_positive (b1 l1 b2 l2 lam: real)
+    requires { 0.0 <. b1 /\ 0.0 <=. l1 /\ 0.0 <. b2 /\ 0.0 <=. l2 /\ 0.0 <=. lam }
+    requires { b1 +. lam *. l1 <. b2 +. lam *. l2 }
+    ensures  { (b2 +. lam *. l2) -. (b1 +. lam *. l1) >. 0.0 }
+  = ()
+
+  (* Exact Convex-Hull Active-Edge Heap-MCKP Step (Strict Feasibility + Termination) *)
+  let heap_mckp_process_entry_2d
+      (entry_c0 cur_c0 next_c1 max_level: int)
+      (cur_bytes budget_bytes d_bytes: int)
+      (cur_lat budget_lat d_lat: real)
+      (cur_err d_err: real) : (bool, int, int, real, real)
+    requires { 0 <= cur_c0 <= max_level }
+    requires { 0 <= cur_bytes <= budget_bytes }
+    requires { 0.0 <=. cur_lat /\ cur_lat <=. budget_lat }
+    requires { 0.0 <=. cur_err /\ 0.0 <. d_err /\ d_err <=. cur_err }
+    requires { entry_c0 = cur_c0 -> cur_c0 < next_c1 /\ next_c1 <= max_level }
+    ensures  { let (applied, new_c, new_b, new_l, new_e) = result in
+               new_b <= budget_bytes /\ new_l <=. budget_lat /\
+               0.0 <=. new_e /\ new_e <=. cur_err /\
+               (applied = True ->
+                  new_c = next_c1 /\ new_c > cur_c0 /\ new_c <= max_level /\
+                  (max_level - new_c) < (max_level - cur_c0) /\
+                  new_b = cur_bytes + d_bytes /\ new_l = cur_lat +. d_lat /\ new_e <. cur_err) /\
+               (applied = False ->
+                  new_c = cur_c0 /\ new_b = cur_bytes /\ new_l = cur_lat /\ new_e = cur_err) }
+  = if entry_c0 <> cur_c0 then
+      (false, cur_c0, cur_bytes, cur_lat, cur_err)
+    else if cur_bytes + d_bytes > budget_bytes || cur_lat +. d_lat >. budget_lat then
+      (false, cur_c0, cur_bytes, cur_lat, cur_err)
+    else
+      (true, next_c1, cur_bytes + d_bytes, cur_lat +. d_lat, cur_err -. d_err)
+end
+
+module SafetensorsStreamAudit
+  use int.Int
+  use int.EuclideanDivision
+
+  let stream_layer_transition (already_opt: bool) (opt_count: int) : (bool, int)
+    requires { (already_opt = True -> opt_count = 1) /\ (already_opt = False -> opt_count = 0) }
+    ensures  { let (now_opt, new_cnt) = result in now_opt = True /\ new_cnt = 1 }
+  = if already_opt then (true, opt_count) else (true, opt_count + 1)
+
+  let safetensors_header_pad (raw_len: int) : int
+    requires { raw_len >= 0 }
+    ensures  { 0 <= result < 8 /\ mod (raw_len + result) 8 = 0 }
+  = let rem = mod raw_len 8 in
+    if rem = 0 then 0 else 8 - rem
+end
+
+(* ------------------------------------------------------------------------- *)
+(* Module 4: Overflow-Free Int63 VerifiedReflectionCheckerV3 + B3/B4/B5/B8   *)
+(* ------------------------------------------------------------------------- *)
+module VerifiedReflectionCheckerV3
+  use int.Int
+  use real.RealInfix
+  use mach.int.Int63 as I63
+
+  predicate tensor_cert_valid_v3
+    (min_e max_e min_k max_k exp_max: int)
+    (has_subnormal has_nonfinite parse_ok: bool)
+  = parse_ok = True /\
+    has_subnormal = False /\
+    has_nonfinite = False /\
+    (exp_max = 30 \/ exp_max = 254) /\
+    1 <= min_e /\ min_e <= max_e /\ max_e <= exp_max /\
+    (-exp_max) <= min_k /\ min_k <= max_k /\ max_k <= exp_max /\
+    1 <= min_e + min_k /\ max_e + max_k <= exp_max
+
+  (* Machine Int63 implementation: Why3 proves ZERO integer overflow automatically! *)
+  let check_tensor_cert_i63
+    (min_e max_e min_k max_k exp_max: I63.int63)
+    (has_subnormal has_nonfinite parse_ok: bool) : bool
+    ensures { result = True <->
+              tensor_cert_valid_v3
+                (I63.to_int min_e) (I63.to_int max_e)
+                (I63.to_int min_k) (I63.to_int max_k)
+                (I63.to_int exp_max)
+                has_subnormal has_nonfinite parse_ok }
+  = if not parse_ok || has_subnormal || has_nonfinite then false
+    else if not (I63.(=) exp_max (I63.of_int 30) || I63.(=) exp_max (I63.of_int 254)) then false
+    else if not (I63.(<=) (I63.of_int 1) min_e && I63.(<=) min_e max_e && I63.(<=) max_e exp_max) then false
+    else
+      let neg_emax = I63.(-) (I63.of_int 0) exp_max in
+      if not (I63.(<=) neg_emax min_k && I63.(<=) min_k max_k && I63.(<=) max_k exp_max) then false
+      else
+        let lo_after = I63.(+) min_e min_k in
+        let hi_after = I63.(+) max_e max_k in
+        I63.(<=) (I63.of_int 1) lo_after && I63.(<=) hi_after exp_max
+
+  predicate layer_cert_valid_v3
+    (n_tensors: int)
+    (parse_ok: bool)
+    (fwd_err fwd_tol ortho_err ortho_tol q8k_ratio q8k_tol mse_before mse_after: real)
+  = parse_ok = True /\
+    n_tensors > 0 /\
+    0.0 <=. fwd_err /\ fwd_err <=. fwd_tol /\
+    0.0 <=. ortho_err /\ ortho_err <=. ortho_tol /\
+    0.0 <=. q8k_ratio /\ q8k_ratio <=. q8k_tol /\
+    0.0 <=. mse_after /\ mse_after <=. mse_before
+
+  let check_layer_cert_v3
+    (n_tensors: I63.int63)
+    (parse_ok: bool)
+    (fwd_err fwd_tol ortho_err ortho_tol q8k_ratio q8k_tol mse_before mse_after: real) : bool
+    ensures { result = True <->
+              layer_cert_valid_v3 (I63.to_int n_tensors) parse_ok
+                fwd_err fwd_tol ortho_err ortho_tol q8k_ratio q8k_tol mse_before mse_after }
+  = parse_ok &&
+    I63.(>) n_tensors (I63.of_int 0) &&
+    (0.0 <=. fwd_err) && (fwd_err <=. fwd_tol) &&
+    (0.0 <=. ortho_err) && (ortho_err <=. ortho_tol) &&
+    (0.0 <=. q8k_ratio) && (q8k_ratio <=. q8k_tol) &&
+    (0.0 <=. mse_after) && (mse_after <=. mse_before)
+
+  predicate global_summary_valid_v3
+    (n_layers n_tensors n_failed: int)
+    (sum_before sum_after: real)
+  = n_layers > 0 /\ n_tensors > 0 /\ n_failed = 0 /\
+    0.0 <=. sum_after /\ sum_after <=. sum_before
+
+  let check_global_summary_v3
+    (n_layers n_tensors n_failed: I63.int63)
+    (sum_before sum_after: real) : bool
+    ensures { result = True <->
+              global_summary_valid_v3
+                (I63.to_int n_layers) (I63.to_int n_tensors) (I63.to_int n_failed)
+                sum_before sum_after }
+  = I63.(>) n_layers (I63.of_int 0) &&
+    I63.(>) n_tensors (I63.of_int 0) &&
+    I63.(=) n_failed (I63.of_int 0) &&
+    (0.0 <=. sum_after) && (sum_after <=. sum_before)
+
+  (* Deterministic 1x-per-layer reduction monotonicity *)
+  let lemma reduce_mse_nonregression (b1 a1 b2 a2: real)
+    requires { 0.0 <=. a1 /\ a1 <=. b1 }
+    requires { 0.0 <=. a2 /\ a2 <=. b2 }
+    ensures  { 0.0 <=. (a1 +. a2) /\ (a1 +. a2) <=. (b1 +. b2) }
+  = ()
+
+  (* --- Explicit Refutation Lemmas for V2 Exploits B3, B4, B5, B8 --- *)
+
+  (* B3: i32::MAX wraparound & inverted min_k > max_k MUST be rejected *)
+  lemma exploit_b3_max_k_overflow_rejected :
+    not (tensor_cert_valid_v3 100 200 0 2147483647 254 False False True)
+
+  lemma exploit_b3_inverted_k_rejected :
+    not (tensor_cert_valid_v3 100 200 50 (-50) 254 False False True)
+
+  (* B4: Sub-1e-15 MSE regression MUST be rejected (exact real comparison!) *)
+  lemma exploit_b4_tiny_mse_regression_rejected :
+    not (layer_cert_valid_v3 3 True 0.0 0.00001 0.0 0.00001 1.0 1.0 0.0 0.0000000000000004)
+
+  (* B5: Huge ortho_err & 0-layer no-op MUST be rejected *)
+  lemma exploit_b5_ortho_err_rejected :
+    not (layer_cert_valid_v3 3 True 0.0 0.00001 999.0 0.00001 1.0 1.0 1.0 0.9)
+
+  lemma exploit_b5_zero_layers_rejected :
+    not (global_summary_valid_v3 0 0 0 0.0 0.0)
+
+  (* B8: F16 overflow (e=28, k=+4 -> 32 > 30) MUST be rejected *)
+  lemma exploit_b8_f16_overflow_rejected :
+    not (tensor_cert_valid_v3 10 28 0 4 30 False False True)
+end
+
+(* ------------------------------------------------------------------------- *)
+(* Module 5: Zero-Translation C-Extractable Decision Core (`why3 extract -D c`) *)
+(* Uses mach.int.Int64 + IEEE-754 non-negative f64 monotonic bit ordering:   *)
+(*   0.0 <= x <= y (finite)  <=>  0 <= bits(x) <= bits(y) < 0x7ff0000000000000 *)
+(* Extracted directly via `why3 extract -D c` into tools/verif_core_extracted.c *)
+(* and statically linked into tools/verif_checker.exe via Rust `extern "C"`! *)
+(* ------------------------------------------------------------------------- *)
+module VerifiedReflectionCoreC
+  use int.Int
+  use mach.int.Int64
+
+  (* 0x7ff0000000000000 = 9218868437227405312 = IEEE-754 +Inf bit pattern *)
+  constant f64_pos_inf_bits : int = 9218868437227405312
+
+  predicate f64_nonneg_le_bits (a b: int) =
+    0 <= a /\ a <= b /\ b < f64_pos_inf_bits
+
+  let check_f64_nonneg_le_c (a b: int64) : int64
+    ensures { (to_int result = 1) <-> f64_nonneg_le_bits (to_int a) (to_int b) }
+    ensures { to_int result = 0 \/ to_int result = 1 }
+  = if (0: int64) <= a && a <= b && b < (9218868437227405312: int64) then (1: int64) else (0: int64)
+
+  let check_tensor_cert_c
+    (min_e max_e min_k max_k exp_max has_subnormal has_nonfinite parse_ok: int64) : int64
+    ensures {
+      (to_int result = 1) <->
+      (to_int parse_ok = 1 /\
+       to_int has_subnormal = 0 /\
+       to_int has_nonfinite = 0 /\
+       (to_int exp_max = 30 \/ to_int exp_max = 254) /\
+       1 <= to_int min_e /\ to_int min_e <= to_int max_e /\ to_int max_e <= to_int exp_max /\
+       (-(to_int exp_max)) <= to_int min_k /\ to_int min_k <= to_int max_k /\ to_int max_k <= to_int exp_max /\
+       1 <= to_int min_e + to_int min_k /\ to_int max_e + to_int max_k <= to_int exp_max) }
+    ensures { to_int result = 0 \/ to_int result = 1 }
+  = if not (parse_ok = (1: int64)) || not (has_subnormal = (0: int64)) || not (has_nonfinite = (0: int64)) then (0: int64)
+    else if not (exp_max = (30: int64) || exp_max = (254: int64)) then (0: int64)
+    else if not ((1: int64) <= min_e && min_e <= max_e && max_e <= exp_max) then (0: int64)
+    else
+      let neg_emax = (0: int64) - exp_max in
+      if not (neg_emax <= min_k && min_k <= max_k && max_k <= exp_max) then (0: int64)
+      else
+        let lo_after = min_e + min_k in
+        let hi_after = max_e + max_k in
+        if (1: int64) <= lo_after && hi_after <= exp_max then (1: int64) else (0: int64)
+
+  let check_layer_cert_c
+    (n_tensors parse_ok fwd_err_b fwd_tol_b ortho_err_b ortho_tol_b q8k_ratio_b q8k_tol_b mse_before_b mse_after_b: int64) : int64
+    ensures {
+      (to_int result = 1) <->
+      (to_int parse_ok = 1 /\
+       to_int n_tensors > 0 /\
+       f64_nonneg_le_bits (to_int fwd_err_b) (to_int fwd_tol_b) /\
+       f64_nonneg_le_bits (to_int ortho_err_b) (to_int ortho_tol_b) /\
+       f64_nonneg_le_bits (to_int q8k_ratio_b) (to_int q8k_tol_b) /\
+       f64_nonneg_le_bits (to_int mse_after_b) (to_int mse_before_b)) }
+    ensures { to_int result = 0 \/ to_int result = 1 }
+  = if not (parse_ok = (1: int64)) || not (n_tensors > (0: int64)) then (0: int64)
+    else if check_f64_nonneg_le_c fwd_err_b fwd_tol_b = (1: int64) &&
+            check_f64_nonneg_le_c ortho_err_b ortho_tol_b = (1: int64) &&
+            check_f64_nonneg_le_c q8k_ratio_b q8k_tol_b = (1: int64) &&
+            check_f64_nonneg_le_c mse_after_b mse_before_b = (1: int64)
+    then (1: int64) else (0: int64)
+
+  let check_global_summary_c
+    (n_layers n_tensors n_failed sum_before_b sum_after_b: int64) : int64
+    ensures {
+      (to_int result = 1) <->
+      (to_int n_layers > 0 /\
+       to_int n_tensors > 0 /\
+       to_int n_failed = 0 /\
+       f64_nonneg_le_bits (to_int sum_after_b) (to_int sum_before_b)) }
+    ensures { to_int result = 0 \/ to_int result = 1 }
+  = if n_layers > (0: int64) && n_tensors > (0: int64) && n_failed = (0: int64) &&
+       check_f64_nonneg_le_c sum_after_b sum_before_b = (1: int64)
+    then (1: int64) else (0: int64)
+end
+
+(* ------------------------------------------------------------------------- *)
+(* Module 6: VerifOpt V5 Cayley Acceptance Gate & Spectral-Cap Audit         *)
+(* ------------------------------------------------------------------------- *)
+module V5SpectralAndCayleyAudit
+  use real.RealInfix
+
+  (* Strict Cayley Acceptance Gate: accepted iff strictly beats Hadamard & Id AND ortho <= tol *)
+  let cayley_strict_accept_gate
+      (loss_id loss_had loss_cayley ortho_cayley ortho_tol: real) : (real, real)
+    requires { 0.0 <=. loss_id /\ 0.0 <=. loss_had /\ 0.0 <=. loss_cayley }
+    requires { 0.0 <=. ortho_cayley /\ 0.0 <=. ortho_tol }
+    ensures  { let (chosen_loss, chosen_ortho) = result in
+               0.0 <=. chosen_loss /\
+               chosen_loss <=. loss_id /\
+               chosen_loss <=. loss_had /\
+               0.0 <=. chosen_ortho /\
+               chosen_ortho <=. ortho_tol }
+  = let (base_loss, base_ortho) =
+      if loss_had <. loss_id then (loss_had, 0.0) else (loss_id, 0.0) in
+    if ortho_cayley <=. ortho_tol && loss_cayley <. base_loss then
+      (loss_cayley, ortho_cayley)
+    else
+      (base_loss, base_ortho)
+
+  (* Certified Spectral Bound Option Cap: admits option iff 0 <= spec_err <= max_cap *)
+  let spectral_cap_admit (spec_err max_cap: real) : bool
+    requires { 0.0 <=. spec_err /\ 0.0 <=. max_cap }
+    ensures  { result = True <-> spec_err <=. max_cap }
+  = spec_err <=. max_cap
+end
+
+(* ------------------------------------------------------------------------- *)
+(* Module 7: VerifOpt V6 Monotone Fixed-Point Trajectory Certificate Audit   *)
+(* ------------------------------------------------------------------------- *)
+module V6FixedPointAudit
+  use int.Int
+  use real.RealInfix
+
+  type traj = int -> real
+
+  (* Single-round strict monotonic fixed-point gate *)
+  let fixed_point_accept_step (kl_prev kl_cand: real) : (bool, real)
+    requires { 0.0 <=. kl_prev /\ 0.0 <=. kl_cand }
+    ensures  { let (acc, kl_next) = result in
+               0.0 <=. kl_next /\ kl_next <=. kl_prev /\
+               (acc = True <-> kl_cand <. kl_prev) /\
+               (acc = True -> kl_next = kl_cand) /\
+               (acc = False -> kl_next = kl_prev) }
+  = if kl_cand <. kl_prev then (true, kl_cand) else (false, kl_prev)
+
+  (* Inductive trajectory certificate verifier: kl[t+1] <= kl[t] for all t < n => kl[n] <= kl[0] *)
+  predicate trajectory_monotone (kl: traj) (n: int) =
+    0 <= n /\ 0.0 <=. kl 0 /\
+    (forall t: int. 0 <= t < n -> 0.0 <=. kl (t + 1) /\ kl (t + 1) <=. kl t)
+
+  let rec ghost verify_trajectory_monotone (kl: traj) (n: int) : unit
+    requires { trajectory_monotone kl n }
+    ensures  { 0.0 <=. kl n /\ kl n <=. kl 0 }
+    variant  { n }
+  = if n > 0 then begin
+      verify_trajectory_monotone kl (n - 1);
+      assert { kl n <=. kl (n - 1) }
+    end
+
+  (* Explicit refutation lemma: a non-improving round MUST NOT be accepted! *)
+  predicate round_accepted (kl_prev kl_cand: real) =
+    0.0 <=. kl_prev /\ 0.0 <=. kl_cand /\ kl_cand <. kl_prev
+
+  lemma regression_round_rejected :
+    not (round_accepted 0.035 0.036)
+
+  lemma equal_kld_round_not_strictly_improving :
+    not (round_accepted 0.035 0.035)
+end
+
+(* ------------------------------------------------------------------------- *)
+(* Module 8: VerifOpt V7 Domain-Fairness & E2E Polish Certificate Audit      *)
+(* ------------------------------------------------------------------------- *)
+module V7FairnessAudit
+  use real.RealInfix
+
+  predicate fairness_cert_valid
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher kl_before kl_after: real) =
+    0.0 <. eta /\ eta <=. 1.0 /\
+    1.0 <=. kappa_max /\ 1.0 <=. obs_kappa /\ obs_kappa <=. kappa_max /\
+    0.0 <. fisher_floor /\ fisher_floor <=. 1.0 /\ fisher_floor <=. obs_min_fisher /\
+    0.0 <=. kl_after /\ kl_after <=. kl_before
+
+  let check_v7_fairness_cert
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher kl_before kl_after: real) : bool
+    ensures {
+      result = True <->
+      fairness_cert_valid eta kappa_max obs_kappa fisher_floor obs_min_fisher kl_before kl_after }
+  = (0.0 <. eta) && (eta <=. 1.0) &&
+    (1.0 <=. kappa_max) && (1.0 <=. obs_kappa) && (obs_kappa <=. kappa_max) &&
+    (0.0 <. fisher_floor) && (fisher_floor <=. 1.0) && (fisher_floor <=. obs_min_fisher) &&
+    (0.0 <=. kl_after) && (kl_after <=. kl_before)
+
+  (* Soundness & Refutation Lemmas: invalid fairness certs MUST be rejected! *)
+  lemma valid_v7_cert_accepted :
+    fairness_cert_valid 0.05 2000.0 1850.0 0.15 0.15 0.045 0.041
+
+  lemma zero_eta_rejected :
+    not (fairness_cert_valid 0.0 2000.0 1850.0 0.15 0.15 0.045 0.041)
+
+  lemma kappa_violation_rejected :
+    not (fairness_cert_valid 0.05 2000.0 2500.0 0.15 0.15 0.045 0.041)
+
+  lemma starved_fisher_rejected :
+    not (fairness_cert_valid 0.05 2000.0 1850.0 0.15 0.02 0.045 0.041)
+
+  lemma e2e_kld_regression_rejected :
+    not (fairness_cert_valid 0.05 2000.0 1850.0 0.15 0.15 0.045 0.048)
+end
+
+(* ------------------------------------------------------------------------- *)
+(* Module 9: VerifOpt V8 Coupled Scale-LDLQ & Runtime Q8K/Q8_1 Audit         *)
+(* ------------------------------------------------------------------------- *)
+module V8CoupledAndQ8KAudit
+  use int.Int
+  use real.RealInfix
+
+  (* act_mode encoding: 0=none, 1=q8_K, 2=q8_1, 3=mixed *)
+  predicate v8_cert_valid
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       loss_rtn loss_v7 loss_v8 kl_before kl_after: real)
+      (n_regressed_rows act_mode: int) =
+    0.0 <. eta /\ eta <=. 1.0 /\
+    1.0 <=. kappa_max /\ 1.0 <=. obs_kappa /\ obs_kappa <=. kappa_max /\
+    0.0 <. fisher_floor /\ fisher_floor <=. 1.0 /\ fisher_floor <=. obs_min_fisher /\
+    0.0 <=. loss_v8 /\ loss_v8 <=. loss_v7 /\ loss_v7 <=. loss_rtn /\
+    n_regressed_rows = 0 /\
+    0.0 <=. kl_after /\ kl_after <=. kl_before /\
+    0 <= act_mode /\ act_mode <= 3
+
+  let check_v8_coupled_q8k_cert
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       loss_rtn loss_v7 loss_v8 kl_before kl_after: real)
+      (n_regressed_rows act_mode: int) : bool
+    ensures {
+      result = True <->
+      v8_cert_valid eta kappa_max obs_kappa fisher_floor obs_min_fisher
+                    loss_rtn loss_v7 loss_v8 kl_before kl_after
+                    n_regressed_rows act_mode }
+  = (0.0 <. eta) && (eta <=. 1.0) &&
+    (1.0 <=. kappa_max) && (1.0 <=. obs_kappa) && (obs_kappa <=. kappa_max) &&
+    (0.0 <. fisher_floor) && (fisher_floor <=. 1.0) && (fisher_floor <=. obs_min_fisher) &&
+    (0.0 <=. loss_v8) && (loss_v8 <=. loss_v7) && (loss_v7 <=. loss_rtn) &&
+    (n_regressed_rows = 0) &&
+    (0.0 <=. kl_after) && (kl_after <=. kl_before) &&
+    (0 <= act_mode) && (act_mode <= 3)
+
+  (* Soundness & Refutation Lemmas *)
+  lemma valid_v8_cert_accepted :
+    v8_cert_valid 0.05 2000.0 1980.0 0.15 0.15 1.000 0.610 0.595 0.055 0.051 0 2
+
+  lemma v8_worse_than_v7_rejected :
+    not (v8_cert_valid 0.05 2000.0 1980.0 0.15 0.15 1.000 0.610 0.615 0.055 0.051 0 2)
+
+  lemma regressed_row_rejected :
+    not (v8_cert_valid 0.05 2000.0 1980.0 0.15 0.15 1.000 0.610 0.595 0.055 0.051 1 2)
+
+  lemma invalid_act_mode_rejected :
+    not (v8_cert_valid 0.05 2000.0 1980.0 0.15 0.15 1.000 0.610 0.595 0.055 0.051 0 4)
+
+  lemma v8_e2e_kld_regression_rejected :
+    not (v8_cert_valid 0.05 2000.0 1980.0 0.15 0.15 1.000 0.610 0.595 0.055 0.057 0 2)
+
+  lemma v8_kappa_violation_rejected :
+    not (v8_cert_valid 0.05 2000.0 2400.0 0.15 0.15 1.000 0.610 0.595 0.055 0.051 0 2)
+end
+
+(* ------------------------------------------------------------------------- *)
+(* Module 10: VerifOpt V9 Sub-4-Bit, Zero-Loss Q8_K Denoise & Generality     *)
+(* ------------------------------------------------------------------------- *)
+module V9GeneralityAndDenoiseAudit
+  use int.Int
+  use real.RealInfix
+
+  predicate v9_cert_valid
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       max_w_prod_diff kl_before kl_after: real)
+      (n_regressed_rows n_codes_changed f16_exp_min f16_exp_max
+       targets_passed targets_total: int)
+      (adaln_fail_closed: bool) =
+    0.0 <. eta /\ eta <=. 1.0 /\
+    1.0 <=. kappa_max /\ 1.0 <=. obs_kappa /\ obs_kappa <=. kappa_max /\
+    0.0 <. fisher_floor /\ fisher_floor <=. 1.0 /\ fisher_floor <=. obs_min_fisher /\
+    n_regressed_rows = 0 /\
+    max_w_prod_diff = 0.0 /\
+    n_codes_changed = 0 /\
+    1 <= f16_exp_min /\ f16_exp_min <= f16_exp_max /\ f16_exp_max <= 30 /\
+    0.0 <=. kl_after /\ kl_after <=. kl_before /\
+    0 < targets_total /\ targets_passed = targets_total /\
+    adaln_fail_closed = True
+
+  let check_v9_cert
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       max_w_prod_diff kl_before kl_after: real)
+      (n_regressed_rows n_codes_changed f16_exp_min f16_exp_max
+       targets_passed targets_total: int)
+      (adaln_fail_closed: bool) : bool
+    ensures {
+      result = True <->
+      v9_cert_valid eta kappa_max obs_kappa fisher_floor obs_min_fisher
+                    max_w_prod_diff kl_before kl_after
+                    n_regressed_rows n_codes_changed f16_exp_min f16_exp_max
+                    targets_passed targets_total adaln_fail_closed }
+  = (0.0 <. eta) && (eta <=. 1.0) &&
+    (1.0 <=. kappa_max) && (1.0 <=. obs_kappa) && (obs_kappa <=. kappa_max) &&
+    (0.0 <. fisher_floor) && (fisher_floor <=. 1.0) && (fisher_floor <=. obs_min_fisher) &&
+    (n_regressed_rows = 0) &&
+    (0.0 <=. max_w_prod_diff) && (max_w_prod_diff <=. 0.0) &&
+    (n_codes_changed = 0) &&
+    (1 <= f16_exp_min) && (f16_exp_min <= f16_exp_max) && (f16_exp_max <= 30) &&
+    (0.0 <=. kl_after) && (kl_after <=. kl_before) &&
+    (0 < targets_total) && (targets_passed = targets_total) &&
+    adaln_fail_closed
+
+  (* Soundness & Refutation Lemmas *)
+  lemma valid_v9_cert_accepted :
+    v9_cert_valid 0.05 2000.0 1950.0 0.15 0.15 0.0 0.076 0.075 0 0 4 24 10 10 True
+
+  lemma v9_nonzero_weight_distortion_rejected :
+    not (v9_cert_valid 0.05 2000.0 1950.0 0.15 0.15 0.0001 0.076 0.075 0 0 4 24 10 10 True)
+
+  lemma v9_altered_weight_code_rejected :
+    not (v9_cert_valid 0.05 2000.0 1950.0 0.15 0.15 0.0 0.076 0.075 0 1 4 24 10 10 True)
+
+  lemma v9_f16_exp_overflow_rejected :
+    not (v9_cert_valid 0.05 2000.0 1950.0 0.15 0.15 0.0 0.076 0.075 0 0 4 31 10 10 True)
+
+  lemma v9_f16_exp_subnormal_rejected :
+    not (v9_cert_valid 0.05 2000.0 1950.0 0.15 0.15 0.0 0.076 0.075 0 0 0 24 10 10 True)
+
+  lemma v9_incomplete_generality_matrix_rejected :
+    not (v9_cert_valid 0.05 2000.0 1950.0 0.15 0.15 0.0 0.076 0.075 0 0 4 24 9 10 True)
+
+  lemma v9_missing_adaln_guard_rejected :
+    not (v9_cert_valid 0.05 2000.0 1950.0 0.15 0.15 0.0 0.076 0.075 0 0 4 24 10 10 False)
+end
+
+(* ========================================================================= *)
+(* Module 11: V10 2D Latency-Pareto & Speed-Format Certificate Audit         *)
+(* ========================================================================= *)
+module V10LatencyParetoAudit
+  use int.Int
+  use real.RealInfix
+
+  predicate v10_cert_valid
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       achieved_bpw target_bpw est_tg_us target_tg_us lam
+       mxfp4_diff q40_diff iq4nl_diff kl_before kl_after: real)
+      (n_shape_regimes bisect_steps n_regressed_rows: int) =
+    0.0 <. eta /\ eta <=. 1.0 /\
+    1.0 <=. kappa_max /\ 1.0 <=. obs_kappa /\ obs_kappa <=. kappa_max /\
+    0.0 <. fisher_floor /\ fisher_floor <=. 1.0 /\ fisher_floor <=. obs_min_fisher /\
+    0.0 <. achieved_bpw /\ achieved_bpw <=. target_bpw /\
+    0.0 <. est_tg_us /\ est_tg_us <=. target_tg_us /\
+    0.0 <=. lam /\
+    5 <= n_shape_regimes /\
+    1 <= bisect_steps /\
+    n_regressed_rows = 0 /\
+    mxfp4_diff = 0.0 /\ q40_diff = 0.0 /\ iq4nl_diff = 0.0 /\
+    0.0 <=. kl_after /\ kl_after <=. kl_before
+
+  let check_v10_cert
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       achieved_bpw target_bpw est_tg_us target_tg_us lam
+       mxfp4_diff q40_diff iq4nl_diff kl_before kl_after: real)
+      (n_shape_regimes bisect_steps n_regressed_rows: int) : bool
+    ensures {
+      result = True <->
+      v10_cert_valid eta kappa_max obs_kappa fisher_floor obs_min_fisher
+                     achieved_bpw target_bpw est_tg_us target_tg_us lam
+                     mxfp4_diff q40_diff iq4nl_diff kl_before kl_after
+                     n_shape_regimes bisect_steps n_regressed_rows }
+  = (0.0 <. eta) && (eta <=. 1.0) &&
+    (1.0 <=. kappa_max) && (1.0 <=. obs_kappa) && (obs_kappa <=. kappa_max) &&
+    (0.0 <. fisher_floor) && (fisher_floor <=. 1.0) && (fisher_floor <=. obs_min_fisher) &&
+    (0.0 <. achieved_bpw) && (achieved_bpw <=. target_bpw) &&
+    (0.0 <. est_tg_us) && (est_tg_us <=. target_tg_us) &&
+    (0.0 <=. lam) &&
+    (5 <= n_shape_regimes) &&
+    (1 <= bisect_steps) &&
+    (n_regressed_rows = 0) &&
+    (0.0 <=. mxfp4_diff) && (mxfp4_diff <=. 0.0) &&
+    (0.0 <=. q40_diff) && (q40_diff <=. 0.0) &&
+    (0.0 <=. iq4nl_diff) && (iq4nl_diff <=. 0.0) &&
+    (0.0 <=. kl_after) && (kl_after <=. kl_before)
+
+  (* Soundness & Refutation Lemmas *)
+  lemma valid_v10_cert_accepted :
+    v10_cert_valid 0.05 2000.0 1980.0 0.15 0.15 4.15 4.20 1420.0 1500.0 850000.0 0.0 0.0 0.0 0.095 0.089 5 18 0
+
+  lemma v10_latency_cap_exceeded_rejected :
+    not (v10_cert_valid 0.05 2000.0 1980.0 0.15 0.15 4.15 4.20 1550.0 1500.0 850000.0 0.0 0.0 0.0 0.095 0.089 5 18 0)
+
+  lemma v10_bpw_cap_exceeded_rejected :
+    not (v10_cert_valid 0.05 2000.0 1980.0 0.15 0.15 4.25 4.20 1420.0 1500.0 850000.0 0.0 0.0 0.0 0.095 0.089 5 18 0)
+
+  lemma v10_negative_lambda_rejected :
+    not (v10_cert_valid 0.05 2000.0 1980.0 0.15 0.15 4.15 4.20 1420.0 1500.0 (-1.0) 0.0 0.0 0.0 0.095 0.089 5 18 0)
+
+  lemma v10_incomplete_shape_regimes_rejected :
+    not (v10_cert_valid 0.05 2000.0 1980.0 0.15 0.15 4.15 4.20 1420.0 1500.0 850000.0 0.0 0.0 0.0 0.095 0.089 4 18 0)
+
+  lemma v10_mxfp4_nonzero_diff_rejected :
+    not (v10_cert_valid 0.05 2000.0 1980.0 0.15 0.15 4.15 4.20 1420.0 1500.0 850000.0 0.0001 0.0 0.0 0.095 0.089 5 18 0)
+
+  lemma v10_regressed_row_rejected :
+    not (v10_cert_valid 0.05 2000.0 1980.0 0.15 0.15 4.15 4.20 1420.0 1500.0 850000.0 0.0 0.0 0.0 0.095 0.089 5 18 1)
+end
+
+(* ========================================================================= *)
+(* Module 12: V11 Optimizer-Reduction & Strict IEEE-754 CUDA Parity Audit    *)
+(* ========================================================================= *)
+module V11OptimizerReductionAudit
+  use int.Int
+  use real.RealInfix
+
+  predicate v11_cert_valid
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       rev_chol_rel_err suff_stat_err dequant_diff
+       kl_before kl_after wall_v10_s wall_v11_s: real)
+      (cuda_max_code_diff two_proj_false_neg n_regressed_rows: int)
+      (no_fast_math: bool) =
+    0.0 <. eta /\ eta <=. 1.0 /\
+    1.0 <=. kappa_max /\ 1.0 <=. obs_kappa /\ obs_kappa <=. kappa_max /\
+    0.0 <. fisher_floor /\ fisher_floor <=. 1.0 /\ fisher_floor <=. obs_min_fisher /\
+    0.0 <=. rev_chol_rel_err /\ rev_chol_rel_err <=. 0.0001 /\
+    0.0 <=. suff_stat_err /\ suff_stat_err <=. 0.00001 /\
+    dequant_diff = 0.0 /\
+    cuda_max_code_diff = 0 /\
+    two_proj_false_neg = 0 /\
+    n_regressed_rows = 0 /\
+    0.0 <=. kl_after /\ kl_after <=. kl_before /\
+    0.0 <. wall_v11_s /\ wall_v11_s <=. wall_v10_s /\
+    no_fast_math = True
+
+  let check_v11_cert
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       rev_chol_rel_err suff_stat_err dequant_diff
+       kl_before kl_after wall_v10_s wall_v11_s: real)
+      (cuda_max_code_diff two_proj_false_neg n_regressed_rows: int)
+      (no_fast_math: bool) : bool
+    ensures {
+      result = True <->
+      v11_cert_valid eta kappa_max obs_kappa fisher_floor obs_min_fisher
+                     rev_chol_rel_err suff_stat_err dequant_diff
+                     kl_before kl_after wall_v10_s wall_v11_s
+                     cuda_max_code_diff two_proj_false_neg n_regressed_rows
+                     no_fast_math }
+  = (0.0 <. eta) && (eta <=. 1.0) &&
+    (1.0 <=. kappa_max) && (1.0 <=. obs_kappa) && (obs_kappa <=. kappa_max) &&
+    (0.0 <. fisher_floor) && (fisher_floor <=. 1.0) && (fisher_floor <=. obs_min_fisher) &&
+    (0.0 <=. rev_chol_rel_err) && (rev_chol_rel_err <=. 0.0001) &&
+    (0.0 <=. suff_stat_err) && (suff_stat_err <=. 0.00001) &&
+    (0.0 <=. dequant_diff) && (dequant_diff <=. 0.0) &&
+    (cuda_max_code_diff = 0) &&
+    (two_proj_false_neg = 0) &&
+    (n_regressed_rows = 0) &&
+    (0.0 <=. kl_after) && (kl_after <=. kl_before) &&
+    (0.0 <. wall_v11_s) && (wall_v11_s <=. wall_v10_s) &&
+    no_fast_math
+
+  (* Soundness & Refutation Lemmas *)
+  lemma valid_v11_cert_accepted :
+    v11_cert_valid 0.05 2000.0 1980.0 0.15 0.15 0.000017 0.000001 0.0 0.071 0.069 1006.8 85.0 0 0 0 True
+
+  lemma v11_fast_math_rejected :
+    not (v11_cert_valid 0.05 2000.0 1980.0 0.15 0.15 0.000017 0.000001 0.0 0.071 0.069 1006.8 85.0 0 0 0 False)
+
+  lemma v11_cuda_code_mismatch_rejected :
+    not (v11_cert_valid 0.05 2000.0 1980.0 0.15 0.15 0.000017 0.000001 0.0 0.071 0.069 1006.8 85.0 1 0 0 True)
+
+  lemma v11_two_proj_false_neg_rejected :
+    not (v11_cert_valid 0.05 2000.0 1980.0 0.15 0.15 0.000017 0.000001 0.0 0.071 0.069 1006.8 85.0 0 1 0 True)
+
+  lemma v11_rev_chol_err_exceeded_rejected :
+    not (v11_cert_valid 0.05 2000.0 1980.0 0.15 0.15 0.001 0.000001 0.0 0.071 0.069 1006.8 85.0 0 0 0 True)
+
+  lemma v11_kld_regression_rejected :
+    not (v11_cert_valid 0.05 2000.0 1980.0 0.15 0.15 0.000017 0.000001 0.0 0.071 0.075 1006.8 85.0 0 0 0 True)
+
+  lemma v11_regressed_row_rejected :
+    not (v11_cert_valid 0.05 2000.0 1980.0 0.15 0.15 0.000017 0.000001 0.0 0.071 0.069 1006.8 85.0 0 0 1 True)
+end
+
+(* ========================================================================= *)
+(* Module 13: V12 Grand Synthesis Capstone Certificate Audit                 *)
+(* ========================================================================= *)
+module V12CapstoneAudit
+  use int.Int
+  use real.RealInfix
+
+  predicate v12_cert_valid
+      (level: int) (is_quant: bool)
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       dequant_diff bilin_before bilin_after max_norm_ratio
+       qp_before qp_after kl_before kl_after l0_max_err: real)
+      (l0_codes_flipped n_regressed_rows gen_passed gen_total: int)
+      (no_fast_math rust_ok: bool) =
+    0 <= level /\ level <= 4 /\
+    0.0 <. eta /\ eta <=. 1.0 /\
+    1.0 <=. kappa_max /\ 1.0 <=. obs_kappa /\ obs_kappa <=. kappa_max /\
+    0.0 <. fisher_floor /\ fisher_floor <=. 1.0 /\ fisher_floor <=. obs_min_fisher /\
+    dequant_diff = 0.0 /\
+    0.0 <=. bilin_after /\ bilin_after <=. bilin_before /\
+    1.0 <=. max_norm_ratio /\ max_norm_ratio <=. 1.05 /\
+    0.0 <=. qp_after /\ qp_after <=. qp_before /\
+    0.0 <=. kl_after /\ kl_after <=. kl_before /\
+    0.0 <=. l0_max_err /\
+    0 <= l0_codes_flipped /\
+    (level = 0 /\ is_quant = False -> l0_max_err = 0.0 /\ l0_codes_flipped = 0) /\
+    (level = 0 /\ is_quant = True  -> l0_codes_flipped = 0) /\
+    n_regressed_rows = 0 /\
+    10 <= gen_total /\ gen_passed = gen_total /\
+    no_fast_math = True /\
+    rust_ok = True
+
+  let check_v12_cert
+      (level: int) (is_quant: bool)
+      (eta kappa_max obs_kappa fisher_floor obs_min_fisher
+       dequant_diff bilin_before bilin_after max_norm_ratio
+       qp_before qp_after kl_before kl_after l0_max_err: real)
+      (l0_codes_flipped n_regressed_rows gen_passed gen_total: int)
+      (no_fast_math rust_ok: bool) : bool
+    ensures {
+      result = True <->
+      v12_cert_valid level is_quant
+                     eta kappa_max obs_kappa fisher_floor obs_min_fisher
+                     dequant_diff bilin_before bilin_after max_norm_ratio
+                     qp_before qp_after kl_before kl_after l0_max_err
+                     l0_codes_flipped n_regressed_rows gen_passed gen_total
+                     no_fast_math rust_ok }
+  = (0 <= level) && (level <= 4) &&
+    (0.0 <. eta) && (eta <=. 1.0) &&
+    (1.0 <=. kappa_max) && (1.0 <=. obs_kappa) && (obs_kappa <=. kappa_max) &&
+    (0.0 <. fisher_floor) && (fisher_floor <=. 1.0) && (fisher_floor <=. obs_min_fisher) &&
+    (0.0 <=. dequant_diff) && (dequant_diff <=. 0.0) &&
+    (0.0 <=. bilin_after) && (bilin_after <=. bilin_before) &&
+    (1.0 <=. max_norm_ratio) && (max_norm_ratio <=. 1.05) &&
+    (0.0 <=. qp_after) && (qp_after <=. qp_before) &&
+    (0.0 <=. kl_after) && (kl_after <=. kl_before) &&
+    (0.0 <=. l0_max_err) &&
+    (0 <= l0_codes_flipped) &&
+    ((level <> 0) || is_quant || ((0.0 <=. l0_max_err) && (l0_max_err <=. 0.0) && (l0_codes_flipped = 0))) &&
+    ((level <> 0) || (not is_quant) || (l0_codes_flipped = 0)) &&
+    (n_regressed_rows = 0) &&
+    (10 <= gen_total) && (gen_passed = gen_total) &&
+    no_fast_math && rust_ok
+
+  (* Soundness & Refutation Lemmas *)
+  lemma valid_v12_level2_accepted :
+    v12_cert_valid 2 False 0.05 2000.0 1985.0 0.15 0.15 0.0 0.57 0.44 1.03 2.38 2.35 0.072 0.068 0.0 0 0 10 10 True True
+
+  lemma valid_v12_level0_float_accepted :
+    v12_cert_valid 0 False 0.05 2000.0 1.0 0.15 0.15 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0 0 10 10 True True
+
+  lemma valid_v12_level0_quant_accepted :
+    v12_cert_valid 0 True 0.05 2000.0 1900.0 0.15 0.15 0.0 0.0 0.0 1.0 0.0 0.0 0.076 0.075 0.0 0 0 10 10 True True
+
+  lemma v12_level0_float_nonzero_err_rejected :
+    not (v12_cert_valid 0 False 0.05 2000.0 1.0 0.15 0.15 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0001 0 0 10 10 True True)
+
+  lemma v12_level0_quant_flipped_code_rejected :
+    not (v12_cert_valid 0 True 0.05 2000.0 1900.0 0.15 0.15 0.0 0.0 0.0 1.0 0.0 0.0 0.076 0.075 0.0 1 0 10 10 True True)
+
+  lemma v12_bilinear_regression_rejected :
+    not (v12_cert_valid 2 False 0.05 2000.0 1985.0 0.15 0.15 0.0 0.57 0.59 1.03 2.38 2.35 0.072 0.068 0.0 0 0 10 10 True True)
+
+  lemma v12_norm_inflation_rejected :
+    not (v12_cert_valid 2 False 0.05 2000.0 1985.0 0.15 0.15 0.0 0.57 0.44 1.08 2.38 2.35 0.072 0.068 0.0 0 0 10 10 True True)
+
+  lemma v12_quad_perm_regression_rejected :
+    not (v12_cert_valid 4 False 0.05 2000.0 1985.0 0.15 0.15 0.0 0.57 0.44 1.03 2.38 2.41 0.072 0.068 0.0 0 0 10 10 True True)
+
+  lemma v12_fast_math_rejected :
+    not (v12_cert_valid 2 False 0.05 2000.0 1985.0 0.15 0.15 0.0 0.57 0.44 1.03 2.38 2.35 0.072 0.068 0.0 0 0 10 10 False True)
+
+  lemma v12_incomplete_generality_rejected :
+    not (v12_cert_valid 2 False 0.05 2000.0 1985.0 0.15 0.15 0.0 0.57 0.44 1.03 2.38 2.35 0.072 0.068 0.0 0 0 9 10 True True)
+
+  lemma v12_invalid_level_rejected :
+    not (v12_cert_valid 5 False 0.05 2000.0 1985.0 0.15 0.15 0.0 0.57 0.44 1.03 2.38 2.35 0.072 0.068 0.0 0 0 10 10 True True)
+end
+
+(* ========================================================================= *)
+(* Module 14: Universal Multi-Modality Audit (LLM, Diffusion Image/LM, 3DGS) *)
+(* ========================================================================= *)
+module UniversalModalityAudit
+  use int.Int
+  use real.RealInfix
+
+  (* modality: 0 = LLM, 1 = Diffusion Image, 2 = Diffusion LM, 3 = 3DGS *)
+  predicate universal_cert_valid
+      (modality level cuda_abi: int)
+      (no_fast_math sha256_ok adaln_protected vae_protected: bool)
+      (loop_amp_factor err_before err_after max_rot_err max_pixel_diff step_before step_after: real) =
+    0 <= modality /\ modality <= 3 /\
+    0 <= level /\ level <= 4 /\
+    1200 <= cuda_abi /\
+    no_fast_math = True /\
+    sha256_ok = True /\
+    0.0 <=. err_after /\ err_after <=. err_before /\
+    0.0 <=. max_rot_err /\
+    0.0 <=. max_pixel_diff /\
+    0.0 <=. step_after /\ step_after <=. step_before /\
+    (modality = 1 -> adaln_protected = True /\ vae_protected = True) /\
+    (modality = 2 -> adaln_protected = True /\ 1.0 <=. loop_amp_factor) /\
+    (modality = 3 /\ level = 0 -> max_rot_err <=. 0.000001 /\ max_pixel_diff <=. 0.00001)
+
+  let check_universal_cert
+      (modality level cuda_abi: int)
+      (no_fast_math sha256_ok adaln_protected vae_protected: bool)
+      (loop_amp_factor err_before err_after max_rot_err max_pixel_diff step_before step_after: real) : bool
+    ensures {
+      result = True <->
+      universal_cert_valid modality level cuda_abi
+                           no_fast_math sha256_ok adaln_protected vae_protected
+                           loop_amp_factor err_before err_after max_rot_err max_pixel_diff step_before step_after }
+  = (0 <= modality) && (modality <= 3) &&
+    (0 <= level) && (level <= 4) &&
+    (1200 <= cuda_abi) &&
+    no_fast_math && sha256_ok &&
+    (0.0 <=. err_after) && (err_after <=. err_before) &&
+    (0.0 <=. max_rot_err) &&
+    (0.0 <=. max_pixel_diff) &&
+    (0.0 <=. step_after) && (step_after <=. step_before) &&
+    ((modality <> 1) || (adaln_protected && vae_protected)) &&
+    ((modality <> 2) || (adaln_protected && (1.0 <=. loop_amp_factor))) &&
+    ((modality <> 3) || (level <> 0) || ((max_rot_err <=. 0.000001) && (max_pixel_diff <=. 0.00001)))
+
+  (* Soundness Lemmas: valid certificates across all 4 modalities are ACCEPTED *)
+  lemma valid_llm_cert_accepted :
+    universal_cert_valid 0 2 1200 True True True True 1.0 0.080 0.068 0.0 0.0 0.0 0.0
+
+  lemma valid_diffusion_image_cert_accepted :
+    universal_cert_valid 1 2 1200 True True True True 1.0 0.120 0.045 0.0 0.0 0.0 0.0
+
+  lemma valid_diffusion_lm_cert_accepted :
+    universal_cert_valid 2 2 1200 True True True False 8.0 0.250 0.090 0.0 0.0 0.0 0.0
+
+  lemma valid_3dgs_l0_lossless_accepted :
+    universal_cert_valid 3 0 1200 True True True True 1.0 0.0 0.0 0.0000002 0.0 2.50 0.18
+
+  lemma valid_3dgs_l2_compressed_accepted :
+    universal_cert_valid 3 2 1200 True True True True 1.0 0.050 0.012 0.015 0.040 2.50 0.18
+
+  (* Refutation Lemmas: unsafe / corrupted certificates are REJECTED *)
+  lemma invalid_abi_rejected :
+    not (universal_cert_valid 3 0 1102 True True True True 1.0 0.0 0.0 0.0 0.0 2.50 0.18)
+
+  lemma diffusion_unprotected_adaln_rejected :
+    not (universal_cert_valid 1 2 1200 True True False True 1.0 0.120 0.045 0.0 0.0 0.0 0.0)
+
+  lemma diffusion_unprotected_vae_rejected :
+    not (universal_cert_valid 1 2 1200 True True True False 1.0 0.120 0.045 0.0 0.0 0.0 0.0)
+
+  lemma dlm_invalid_loop_amp_rejected :
+    not (universal_cert_valid 2 2 1200 True True True False 0.5 0.250 0.090 0.0 0.0 0.0 0.0)
+
+  lemma gs3d_l0_render_drift_rejected :
+    not (universal_cert_valid 3 0 1200 True True True True 1.0 0.0 0.0 0.0 0.001 2.50 0.18)
+
+  lemma gs3d_l0_rot_drift_rejected :
+    not (universal_cert_valid 3 0 1200 True True True True 1.0 0.0 0.0 0.0005 0.0 2.50 0.18)
+
+  lemma gs3d_locality_regression_rejected :
+    not (universal_cert_valid 3 2 1200 True True True True 1.0 0.050 0.012 0.01 0.03 2.50 2.80)
+
+  lemma fast_math_enabled_rejected :
+    not (universal_cert_valid 0 2 1200 False True True True 1.0 0.080 0.068 0.0 0.0 0.0 0.0)
+
+  lemma bad_sha256_rejected :
+    not (universal_cert_valid 3 2 1200 True False True True 1.0 0.050 0.012 0.01 0.03 2.50 0.18)
+
+  lemma invalid_modality_rejected :
+    not (universal_cert_valid 4 2 1200 True True True True 1.0 0.050 0.012 0.0 0.0 0.0 0.0)
+end

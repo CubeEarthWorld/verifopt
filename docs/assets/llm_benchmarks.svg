@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-label="VerifOpt LLM Benchmarks">
+<defs><style>
+text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #18181b; }
+.title { font-size: 14px; font-weight: 700; }
+.sub { font-size: 11px; fill: #52525b; }
+.lbl { font-size: 11px; fill: #27272a; }
+.val { font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.grid { stroke: #e4e4e7; stroke-width: 1; }
+.axis { stroke: #a1a1aa; stroke-width: 1.2; }
+</style></defs>
+<rect width="1200" height="420" rx="10" fill="#ffffff" stroke="#e4e4e7" stroke-width="1"/>
+<text x="30" y="36" class="title">4-Domain OOD KLD (EN / JA / Code / Math)</text>
+<text x="30" y="52" class="sub">Lower is better — zero external English corpus</text>
+<text x="154" y="87" text-anchor="end" class="lbl">LFM3 Official Q4_K_M</text>
+<rect x="162" y="75" width="138.7" height="18" rx="3" fill="#94a3b8"/>
+<text x="306.7" y="87" class="val">0.1342 (ref)</text>
+<text x="154" y="121" text-anchor="end" class="lbl">LFM3 VerifOpt L1 Acc</text>
+<rect x="162" y="109" width="51.1" height="18" rx="3" fill="#2563eb"/>
+<text x="219.1" y="121" class="val">0.0495 (-63%)</text>
+<text x="154" y="155" text-anchor="end" class="lbl">LFM3 VerifOpt L2 Bal</text>
+<rect x="162" y="143" width="93.3" height="18" rx="3" fill="#3b82f6"/>
+<text x="261.3" y="155" class="val">0.0903 (-33%)</text>
+<text x="154" y="189" text-anchor="end" class="lbl">LFM3 VerifOpt L3 Trb</text>
+<rect x="162" y="177" width="134.1" height="18" rx="3" fill="#60a5fa"/>
+<text x="302.1" y="189" class="val">0.1298 (-3%)</text>
+<text x="154" y="231" text-anchor="end" class="lbl">LFM2 Unsloth Q4_K_M</text>
+<rect x="162" y="219" width="79.3" height="18" rx="3" fill="#94a3b8"/>
+<text x="247.3" y="231" class="val">0.0767 (ref)</text>
+<text x="154" y="265" text-anchor="end" class="lbl">LFM2 VerifOpt L1 Acc</text>
+<rect x="162" y="253" width="40.3" height="18" rx="3" fill="#059669"/>
+<text x="208.3" y="265" class="val">0.0390 (-49%)</text>
+<text x="154" y="299" text-anchor="end" class="lbl">LFM2 VerifOpt L2 Bal</text>
+<rect x="162" y="287" width="61.2" height="18" rx="3" fill="#10b981"/>
+<text x="229.2" y="299" class="val">0.0592 (-23%)</text>
+<text x="154" y="333" text-anchor="end" class="lbl">LFM2 VerifOpt L3 Trb</text>
+<rect x="162" y="321" width="78.4" height="18" rx="3" fill="#34d399"/>
+<text x="246.4" y="333" class="val">0.0759 (-1%)</text>
+<text x="425" y="36" class="title">Warm Inference Speedup (Unmodified llama.cpp)</text>
+<text x="425" y="52" class="sub">RTX 5070 Ti mirrored A-B-B-A (pp512 / tg128)</text>
+<rect x="425" y="64" width="10" height="10" rx="2" fill="#2563eb"/><text x="439" y="73" class="sub">pp512 Prefill (%)</text>
+<rect x="550" y="64" width="10" height="10" rx="2" fill="#059669"/><text x="564" y="73" class="sub">tg128 Decode (%)</text>
+<line x1="459" y1="324.0" x2="765" y2="324.0" class="grid"/>
+<text x="453" y="328.0" text-anchor="end" class="sub">+0%</text>
+<line x1="459" y1="271.7" x2="765" y2="271.7" class="grid"/>
+<text x="453" y="275.7" text-anchor="end" class="sub">+5%</text>
+<line x1="459" y1="219.5" x2="765" y2="219.5" class="grid"/>
+<text x="453" y="223.5" text-anchor="end" class="sub">+10%</text>
+<line x1="459" y1="167.2" x2="765" y2="167.2" class="grid"/>
+<text x="453" y="171.2" text-anchor="end" class="sub">+15%</text>
+<line x1="459" y1="114.9" x2="765" y2="114.9" class="grid"/>
+<text x="453" y="118.9" text-anchor="end" class="sub">+20%</text>
+<line x1="459" y1="324" x2="765" y2="324" class="axis"/>
+<rect x="476.1" y="156.7" width="18" height="167.3" rx="3" fill="#2563eb"/>
+<text x="485.1" y="151.7" text-anchor="middle" class="val">+16.0</text>
+<rect x="497.1" y="277.0" width="18" height="47.0" rx="3" fill="#059669"/>
+<text x="506.1" y="272.0" text-anchor="middle" class="val">+4.5</text>
+<text x="495.1" y="340" text-anchor="middle" class="sub">LFM3 L2 Bal</text>
+<rect x="535.3" y="132.7" width="18" height="191.3" rx="3" fill="#2563eb"/>
+<text x="544.3" y="127.7" text-anchor="middle" class="val">+18.3</text>
+<rect x="556.3" y="256.0" width="18" height="68.0" rx="3" fill="#059669"/>
+<text x="565.3" y="251.0" text-anchor="middle" class="val">+6.5</text>
+<text x="554.3" y="340" text-anchor="middle" class="sub">LFM3 L3 Turbo</text>
+<rect x="594.5" y="200.6" width="18" height="123.4" rx="3" fill="#2563eb"/>
+<text x="603.5" y="195.6" text-anchor="middle" class="val">+11.8</text>
+<rect x="615.5" y="284.3" width="18" height="39.7" rx="3" fill="#059669"/>
+<text x="624.5" y="279.3" text-anchor="middle" class="val">+3.8</text>
+<text x="613.5" y="340" text-anchor="middle" class="sub">LFM2 L2 Bal</text>
+<rect x="653.7" y="131.6" width="18" height="192.4" rx="3" fill="#2563eb"/>
+<text x="662.7" y="126.6" text-anchor="middle" class="val">+18.4</text>
+<rect x="674.7" y="254.0" width="18" height="70.0" rx="3" fill="#059669"/>
+<text x="683.7" y="249.0" text-anchor="middle" class="val">+6.7</text>
+<text x="672.7" y="340" text-anchor="middle" class="sub">LFM2 L3 Turbo</text>
+<rect x="712.9" y="217.4" width="18" height="106.6" rx="3" fill="#2563eb"/>
+<text x="721.9" y="212.4" text-anchor="middle" class="val">+10.2</text>
+<rect x="733.9" y="258.1" width="18" height="65.9" rx="3" fill="#059669"/>
+<text x="742.9" y="253.1" text-anchor="middle" class="val">+6.3</text>
+<text x="731.9" y="340" text-anchor="middle" class="sub">Post-Unsloth L2</text>
+<text x="815" y="36" class="title">KV-Cache Quantization KLD (WT2 64-ch)</text>
+<text x="815" y="52" class="sub">VerifOpt + Q4_0 KV (-72% VRAM) beats baseline F16 KV</text>
+<rect x="815" y="64" width="10" height="10" rx="2" fill="#1d4ed8"/><text x="829" y="73" class="sub">F16 KV</text>
+<rect x="890" y="64" width="10" height="10" rx="2" fill="#0891b2"/><text x="904" y="73" class="sub">Q8_0 (-47%)</text>
+<rect x="990" y="64" width="10" height="10" rx="2" fill="#d97706"/><text x="1004" y="73" class="sub">Q4_0 (-72%)</text>
+<line x1="855" y1="324.0" x2="1172" y2="324.0" class="grid"/>
+<text x="851" y="328.0" text-anchor="end" class="sub">0.00</text>
+<line x1="855" y1="247.3" x2="1172" y2="247.3" class="grid"/>
+<text x="851" y="251.3" text-anchor="end" class="sub">0.05</text>
+<line x1="855" y1="170.7" x2="1172" y2="170.7" class="grid"/>
+<text x="851" y="174.7" text-anchor="end" class="sub">0.10</text>
+<line x1="855" y1="94.0" x2="1172" y2="94.0" class="grid"/>
+<text x="851" y="98.0" text-anchor="end" class="sub">0.15</text>
+<line x1="855" y1="324" x2="1172" y2="324" class="axis"/>
+<rect x="865.0" y="146.7" width="15" height="177.3" rx="2" fill="#1d4ed8"/>
+<rect x="883.0" y="146.3" width="15" height="177.7" rx="2" fill="#0891b2"/>
+<rect x="901.0" y="122.5" width="15" height="201.5" rx="2" fill="#d97706"/>
+<text x="889.0" y="340" text-anchor="middle" class="sub">LFM3 Off Q4</text>
+<text x="908.0" y="117.5" text-anchor="middle" class="val">0.131</text>
+<rect x="942.2" y="253.7" width="15" height="70.3" rx="2" fill="#1d4ed8"/>
+<rect x="960.2" y="253.7" width="15" height="70.3" rx="2" fill="#0891b2"/>
+<rect x="978.2" y="219.8" width="15" height="104.2" rx="2" fill="#d97706"/>
+<text x="966.2" y="340" text-anchor="middle" class="sub">LFM3 VerifOpt</text>
+<text x="985.2" y="214.8" text-anchor="middle" class="val">0.068</text>
+<rect x="1019.5" y="177.4" width="15" height="146.6" rx="2" fill="#1d4ed8"/>
+<rect x="1037.5" y="176.0" width="15" height="148.0" rx="2" fill="#0891b2"/>
+<rect x="1055.5" y="170.9" width="15" height="153.1" rx="2" fill="#d97706"/>
+<text x="1043.5" y="340" text-anchor="middle" class="sub">LFM2 Unsloth</text>
+<text x="1062.5" y="165.9" text-anchor="middle" class="val">0.100</text>
+<rect x="1096.8" y="276.0" width="15" height="48.0" rx="2" fill="#1d4ed8"/>
+<rect x="1114.8" y="275.4" width="15" height="48.6" rx="2" fill="#0891b2"/>
+<rect x="1132.8" y="236.8" width="15" height="87.2" rx="2" fill="#d97706"/>
+<text x="1120.8" y="340" text-anchor="middle" class="sub">LFM2 VerifOpt</text>
+<text x="1139.8" y="231.8" text-anchor="middle" class="val">0.057</text>
+</svg>

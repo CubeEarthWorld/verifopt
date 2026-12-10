@@ -1,0 +1,26 @@
+# Models, virtualenvs, third-party binaries, local benchmark dumps, build artifacts
+.venv/
+.venv-linux/
+models/
+results/
+tb21_tasks/
+why3/*.vcert
+why3/*.smt2
+tools/llama-cpp/
+__pycache__/
+.pytest_cache/
+.cache/
+AGENTS.md
+*.gguf
+*.kld
+*.safetensors
+*.ply
+*.vgs
+*.spz
+*.dll
+*.so
+*.exe
+*.pdb
+*.obj
+*.lib
+*.exp
