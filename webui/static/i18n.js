@@ -21,7 +21,7 @@ export const DICT = {
   ja: {
     "doc.title": "VerifOpt 形式検証ワークベンチ",
     "a11y.skip": "本文へスキップ",
-    "header.championTitle": "VerifOpt リリース",
+    "header.releaseTitle": "VerifOpt リリース",
     "header.langLabel": "表示言語",
     "header.themeToggle": "ライト / ダークを切り替え",
 
@@ -426,7 +426,7 @@ export const DICT = {
   en: {
     "doc.title": "VerifOpt Formal-Verification Workbench",
     "a11y.skip": "Skip to content",
-    "header.championTitle": "VerifOpt release",
+    "header.releaseTitle": "VerifOpt release",
     "header.langLabel": "Language",
     "header.themeToggle": "Switch light or dark theme",
 
@@ -831,7 +831,7 @@ export const DICT = {
   zh: {
     "doc.title": "VerifOpt 形式化验证工作台",
     "a11y.skip": "跳转到正文",
-    "header.championTitle": "VerifOpt 正式版本",
+    "header.releaseTitle": "VerifOpt 正式版本",
     "header.langLabel": "界面语言",
     "header.themeToggle": "切换浅色 / 深色主题",
 
@@ -1236,7 +1236,7 @@ export const DICT = {
   ko: {
     "doc.title": "VerifOpt 형식 검증 워크벤치",
     "a11y.skip": "본문으로 건너뛰기",
-    "header.championTitle": "VerifOpt 릴리스",
+    "header.releaseTitle": "VerifOpt 릴리스",
     "header.langLabel": "표시 언어",
     "header.themeToggle": "라이트 / 다크 테마 전환",
 

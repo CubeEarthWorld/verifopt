@@ -2357,7 +2357,7 @@ select.input {
   .level-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  #champion-badge {
+  #release-badge {
     display: none;
   }
   .lang-switch .seg-btn {

@@ -1029,8 +1029,9 @@ async def api_job_events(job_id: str, request: Request) -> StreamingResponse:
     async def stream():
         cursor, idle = start, 0.0
         while True:
-            closed = job.closed
-            batch = job.events[cursor:]
+            with job.lock:
+                closed = job.closed
+                batch = job.events[cursor:]
             if batch:
                 idle = 0.0
                 for ev in batch:

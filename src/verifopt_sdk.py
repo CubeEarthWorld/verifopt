@@ -980,7 +980,7 @@ def optimize_model(
     )
     res["modality"] = "llm"
     res["version"] = f"{PRODUCT_NAME} v{SDK_VERSION} (Level {lv} {VERIFOPT_LEVELS[lv]['name']})"
-    res["certificate"] = {**(res.get("v12_certificate") or {}), **cert_meta}
+    res["certificate"] = {**(res.get("certificate") or res.get("v12_certificate") or {}), **cert_meta}
     return res
 
 

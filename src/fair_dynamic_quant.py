@@ -143,7 +143,7 @@ def build_fair_imatrix_corpus(out_path: str | Path, repeats: int = 2) -> dict[st
         txt = domains[dom].strip()
         if not txt:
             continue
-        reps = max(1, math.ceil(target_chars / len(txt)))
+        reps = max(1, (target_chars + len(txt) - 1) // len(txt))
         balanced = ("\n\n".join([txt] * reps))[:target_chars]
         blocks.append(balanced)
         domain_chars[dom] = len(balanced) * max(1, int(repeats))
@@ -300,9 +300,7 @@ def _is_protected_non_quant_tensor(name: str, shape: tuple[int, ...]) -> bool:
     if any(k in nl for k in ("norm", "bias", "ffn_gate_inp", "router", "conv1d", "shortconv.conv", "adaln")):
         return True
     # Very small 2D tensors (e.g. router gates) cost negligible bytes and are critical
-    numel = 1
-    for d in shape:
-        numel *= int(d)
+    numel = math.prod(int(d) for d in shape)
     return numel <= 4096
 
 
@@ -498,9 +496,7 @@ def plan_pareto_dynamic_quant(
     for name, sp in specs.items():
         if _is_protected_non_quant_tensor(name, sp.shape):
             continue
-        numel = 1
-        for d in sp.shape:
-            numel *= int(d)
+        numel = math.prod(int(d) for d in sp.shape)
         in_dim = int(sp.shape[-1])
         is_emb = name in ("token_embd.weight", "output.weight", "model.embed_tokens.weight", "lm_head.weight")
 
@@ -649,7 +645,7 @@ def run_fair_dynamic_quant(
 
     def _emit(stage: str, label: str, pct: float, msg: str) -> None:
         if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Cancelled by user")
+            raise InterruptedError("Cancelled by user")
         if progress_cb is not None:
             progress_cb({
                 "stage": stage,
@@ -773,7 +769,7 @@ def run_fair_dynamic_quant(
             if fair_imatrix_path.exists():
                 cmd.extend(["--imatrix", str(fair_imatrix_path)])
             cmd.extend(["--tensor-type-file", str(spec_path), str(work_src), str(out_p), base_q])
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, check=False)
             if proc.returncode == 0 and out_p.exists():
                 backend_used = "llama_quantize"
             else:

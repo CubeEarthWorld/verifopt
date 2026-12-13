@@ -354,7 +354,7 @@ function renderTelemetry() {
     return;
   }
 
-  $("champion-label").textContent = s.adopted_label || s.adopted_version || "VerifOpt v0.1";
+  $("release-label").textContent = s.adopted_label || s.adopted_version || "VerifOpt v0.1";
   const osName = `${s.os?.system || ""} ${s.os?.machine || ""}`.trim() || "—";
   const footerSdk = $("footer-sdk");
   if (footerSdk) {

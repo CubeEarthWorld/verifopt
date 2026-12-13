@@ -418,7 +418,7 @@ def run_pipeline_v12(
                 if out_p.is_dir() else 0.0
             )
             summary: dict[str, Any] = {
-                "version": f"VerifOpt V12 Capstone (Level {level_id} {cfg['name']})",
+                "version": f"VerifOpt Pipeline (Level {level_id} {cfg['name']})",
                 "level": level_id,
                 "level_name": cfg["name"],
                 "src": str(src_p),
@@ -476,7 +476,7 @@ def run_pipeline_v12(
                 spec_out=spec_out,
                 json_out=None,
             )
-            summary["version"] = f"VerifOpt V12 Capstone (Level {level_id} preserve_codes)"
+            summary["version"] = f"VerifOpt Pipeline (Level {level_id} preserve_codes)"
             summary["level"] = level_id
             summary["level_name"] = "preserve_codes"
             summary["format"] = fmt_name
@@ -609,7 +609,7 @@ def run_pipeline_v12(
             spec_out=spec_out,
             json_out=None,
         )
-        summary["version"] = f"VerifOpt V12 Capstone (Level {level_id} {cfg['name']})"
+        summary["version"] = f"VerifOpt Pipeline (Level {level_id} {cfg['name']})"
         summary["level"] = level_id
         summary["level_name"] = cfg["name"]
         summary["format"] = fmt_name
@@ -699,7 +699,7 @@ def main() -> None:
             json_out=args.json_out,
         )
     except InfeasibleBudgetError as exc:
-        print(f"[VerifPipeline V12 ERROR] {exc}", file=sys.stderr)
+        print(f"[VerifOpt Pipeline ERROR] {exc}", file=sys.stderr)
         raise SystemExit(2)
 
 
