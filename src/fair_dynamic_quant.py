@@ -801,7 +801,7 @@ def run_fair_dynamic_quant(
                     with importance-weighted clip-search packing and fail-closed GGUF integrity check.
       - `synergy` : Composes VerifOpt lossless Po2 gauge pre-conditioning (`optimize_model`) with
                     Speed-Aware Pareto Dynamic Quantization; when `enable_ldlq_synergy=True` on CUDA
-                    causal LLMs, runs full VerifOpt V12 coordination (Cayley SO(d) rotation + real
+                    causal LLMs, runs full VerifOpt coordination (Cayley SO(d) rotation + real
                     Hessian Coupled Scale-LDLQ + E2E Logit-KLD Polish + Rust Zero-TCB verification)
                     over the Pareto-selected bit-width basis.
     """
