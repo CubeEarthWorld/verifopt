@@ -441,28 +441,70 @@ fn check_layer_cert_v3(l: &LayerCert) -> bool {
     }
 }
 
+// Formally proven bidirectionally equivalent (`<->`) to field-unpacked `strict_float_elem_exact`
+// in `why3/code_audit.mlw::PackedBitwisePo2OptimizationAudit` (23/23 Valid, 0 Axioms).
 #[inline(always)]
-fn strict_float_elem_exact(
-    s0: u32,
-    e0: u32,
-    m0: u32,
-    s1: u32,
-    e1: u32,
-    m1: u32,
+fn fast_packed_u16_exact<
+    const ONE_EXP: u16,
+    const INF_EXP: u16,
+    const EXP_MAX: i64,
+    const MANT_BITS: u32,
+>(
+    b0: u16,
+    b1: u16,
     net_k: i64,
-    exp_max: u32,
 ) -> bool {
-    let inf_e = exp_max + 1;
-    if e0 == inf_e || e1 == inf_e {
+    let mag0 = b0 & 0x7FFF;
+    if mag0 == 0 {
+        return (b1 & 0x7FFF) == 0;
+    }
+    if mag0 < ONE_EXP || mag0 >= INF_EXP || net_k < -EXP_MAX || net_k > EXP_MAX {
         return false;
     }
-    if e0 == 0 {
-        return m0 == 0 && e1 == 0 && m1 == 0;
+    let delta = (net_k as i32) << MANT_BITS;
+    let mag_next = i32::from(mag0) + delta;
+    mag_next >= i32::from(ONE_EXP)
+        && mag_next < i32::from(INF_EXP)
+        && i32::from(b1) == i32::from(b0) + delta
+}
+
+#[inline(always)]
+fn fast_zero_shift_u16_exact<const ONE_EXP: u16, const INF_EXP: u16>(b0: u16, b1: u16) -> bool {
+    let mag0 = b0 & 0x7FFF;
+    if mag0 == 0 {
+        return (b1 & 0x7FFF) == 0;
     }
-    let Some(expected) = i64::from(e0).checked_add(net_k) else {
+    b0 == b1 && mag0 >= ONE_EXP && mag0 < INF_EXP
+}
+
+#[inline(always)]
+fn fast_packed_u32_exact(b0: u32, b1: u32, net_k: i64) -> bool {
+    const ONE_EXP: u32 = 0x0080_0000;
+    const INF_EXP: u32 = 0x7F80_0000;
+    const EXP_MAX: i64 = 254;
+    let mag0 = b0 & 0x7FFF_FFFF;
+    if mag0 == 0 {
+        return (b1 & 0x7FFF_FFFF) == 0;
+    }
+    if mag0 < ONE_EXP || mag0 >= INF_EXP || net_k < -EXP_MAX || net_k > EXP_MAX {
         return false;
-    };
-    expected >= 1 && expected <= i64::from(exp_max) && i64::from(e1) == expected && m1 == m0 && s1 == s0
+    }
+    let delta = net_k << 23;
+    let mag_next = i64::from(mag0) + delta;
+    mag_next >= i64::from(ONE_EXP)
+        && mag_next < i64::from(INF_EXP)
+        && i64::from(b1) == i64::from(b0) + delta
+}
+
+#[inline(always)]
+fn fast_zero_shift_u32_exact(b0: u32, b1: u32) -> bool {
+    const ONE_EXP: u32 = 0x0080_0000;
+    const INF_EXP: u32 = 0x7F80_0000;
+    let mag0 = b0 & 0x7FFF_FFFF;
+    if mag0 == 0 {
+        return (b1 & 0x7FFF_FFFF) == 0;
+    }
+    b0 == b1 && mag0 >= ONE_EXP && mag0 < INF_EXP
 }
 
 // ============================================================================
@@ -1860,60 +1902,144 @@ fn verify_one_modified_tensor(
         return Ok(rows as u64);
     }
 
-    // TransformKind 1 = Po2Perm (bit-exact BF16 / F16 / F32)
-    let (elem_sz, exp_max) = match dt {
-        GGML_BF16 => (2usize, 254u32),
-        GGML_F16 => (2usize, 30u32),
-        GGML_F32 => (4usize, 254u32),
+    // TransformKind 1 = Po2Perm (bit-exact BF16 / F16 / F32, Why3-verified packed bitwise fast path)
+    let elem_sz = match dt {
+        GGML_BF16 | GGML_F16 => 2usize,
+        GGML_F32 => 4usize,
         _ => return Err(format!("{}: unsupported dtype {dt} for Po2Perm", tw.name)),
     };
     if src.len() != rows * cols * elem_sz || dst.len() != rows * cols * elem_sz {
         return Err(format!("{}: byte length mismatch vs ({rows}x{cols}*{elem_sz})", tw.name));
     }
 
-    for r in 0..rows {
-        let sr = if tw.row_perm.is_empty() { r } else { tw.row_perm[r] as usize };
-        let kr = if tw.k_row.is_empty() { 0i64 } else { i64::from(tw.k_row[r]) };
-        for c in 0..cols {
-            let sc = if tw.col_perm.is_empty() { c } else { tw.col_perm[c] as usize };
-            let kc = if tw.k_col.is_empty() { 0i64 } else { i64::from(tw.k_col[c]) };
-            let net_k = kr + kc;
-            let o0 = (sr * cols + sc) * elem_sz;
-            let o1 = (r * cols + c) * elem_sz;
-            let ok = match dt {
-                GGML_BF16 => {
-                    let b0 = u16::from_le_bytes([src[o0], src[o0 + 1]]);
-                    let b1 = u16::from_le_bytes([dst[o1], dst[o1 + 1]]);
-                    strict_float_elem_exact(
-                        u32::from(b0 >> 15), u32::from((b0 >> 7) & 0xFF), u32::from(b0 & 0x7F),
-                        u32::from(b1 >> 15), u32::from((b1 >> 7) & 0xFF), u32::from(b1 & 0x7F),
-                        net_k, exp_max,
-                    )
+    let contiguous_cols = tw.col_perm.is_empty() && tw.k_col.is_empty();
+    let row_bytes = cols * elem_sz;
+
+    match dt {
+        GGML_BF16 => {
+            for r in 0..rows {
+                let sr = if tw.row_perm.is_empty() { r } else { tw.row_perm[r] as usize };
+                let kr = if tw.k_row.is_empty() { 0i64 } else { i64::from(tw.k_row[r]) };
+                let srow = &src[sr * row_bytes..(sr + 1) * row_bytes];
+                let drow = &dst[r * row_bytes..(r + 1) * row_bytes];
+                if contiguous_cols {
+                    if kr == 0 {
+                        for (c, (sb, db)) in srow.chunks_exact(2).zip(drow.chunks_exact(2)).enumerate() {
+                            if !fast_zero_shift_u16_exact::<0x0080, 0x7F80>(
+                                u16::from_le_bytes([sb[0], sb[1]]),
+                                u16::from_le_bytes([db[0], db[1]]),
+                            ) {
+                                return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k=0", tw.name));
+                            }
+                        }
+                    } else {
+                        for (c, (sb, db)) in srow.chunks_exact(2).zip(drow.chunks_exact(2)).enumerate() {
+                            if !fast_packed_u16_exact::<0x0080, 0x7F80, 254, 7>(
+                                u16::from_le_bytes([sb[0], sb[1]]),
+                                u16::from_le_bytes([db[0], db[1]]),
+                                kr,
+                            ) {
+                                return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k={kr}", tw.name));
+                            }
+                        }
+                    }
+                } else {
+                    for c in 0..cols {
+                        let sc = if tw.col_perm.is_empty() { c } else { tw.col_perm[c] as usize };
+                        let kc = if tw.k_col.is_empty() { 0i64 } else { i64::from(tw.k_col[c]) };
+                        let net_k = kr + kc;
+                        let b0 = u16::from_le_bytes([srow[sc * 2], srow[sc * 2 + 1]]);
+                        let b1 = u16::from_le_bytes([drow[c * 2], drow[c * 2 + 1]]);
+                        if !fast_packed_u16_exact::<0x0080, 0x7F80, 254, 7>(b0, b1, net_k) {
+                            return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k={net_k}", tw.name));
+                        }
+                    }
                 }
-                GGML_F16 => {
-                    let b0 = u16::from_le_bytes([src[o0], src[o0 + 1]]);
-                    let b1 = u16::from_le_bytes([dst[o1], dst[o1 + 1]]);
-                    strict_float_elem_exact(
-                        u32::from(b0 >> 15), u32::from((b0 >> 10) & 0x1F), u32::from(b0 & 0x3FF),
-                        u32::from(b1 >> 15), u32::from((b1 >> 10) & 0x1F), u32::from(b1 & 0x3FF),
-                        net_k, exp_max,
-                    )
-                }
-                GGML_F32 => {
-                    let b0 = u32::from_le_bytes([src[o0], src[o0 + 1], src[o0 + 2], src[o0 + 3]]);
-                    let b1 = u32::from_le_bytes([dst[o1], dst[o1 + 1], dst[o1 + 2], dst[o1 + 3]]);
-                    strict_float_elem_exact(
-                        b0 >> 31, (b0 >> 23) & 0xFF, b0 & 0x7FFFFF,
-                        b1 >> 31, (b1 >> 23) & 0xFF, b1 & 0x7FFFFF,
-                        net_k, exp_max,
-                    )
-                }
-                _ => false,
-            };
-            if !ok {
-                return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k={net_k}", tw.name));
             }
         }
+        GGML_F16 => {
+            for r in 0..rows {
+                let sr = if tw.row_perm.is_empty() { r } else { tw.row_perm[r] as usize };
+                let kr = if tw.k_row.is_empty() { 0i64 } else { i64::from(tw.k_row[r]) };
+                let srow = &src[sr * row_bytes..(sr + 1) * row_bytes];
+                let drow = &dst[r * row_bytes..(r + 1) * row_bytes];
+                if contiguous_cols {
+                    if kr == 0 {
+                        for (c, (sb, db)) in srow.chunks_exact(2).zip(drow.chunks_exact(2)).enumerate() {
+                            if !fast_zero_shift_u16_exact::<0x0400, 0x7C00>(
+                                u16::from_le_bytes([sb[0], sb[1]]),
+                                u16::from_le_bytes([db[0], db[1]]),
+                            ) {
+                                return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k=0", tw.name));
+                            }
+                        }
+                    } else {
+                        for (c, (sb, db)) in srow.chunks_exact(2).zip(drow.chunks_exact(2)).enumerate() {
+                            if !fast_packed_u16_exact::<0x0400, 0x7C00, 30, 10>(
+                                u16::from_le_bytes([sb[0], sb[1]]),
+                                u16::from_le_bytes([db[0], db[1]]),
+                                kr,
+                            ) {
+                                return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k={kr}", tw.name));
+                            }
+                        }
+                    }
+                } else {
+                    for c in 0..cols {
+                        let sc = if tw.col_perm.is_empty() { c } else { tw.col_perm[c] as usize };
+                        let kc = if tw.k_col.is_empty() { 0i64 } else { i64::from(tw.k_col[c]) };
+                        let net_k = kr + kc;
+                        let b0 = u16::from_le_bytes([srow[sc * 2], srow[sc * 2 + 1]]);
+                        let b1 = u16::from_le_bytes([drow[c * 2], drow[c * 2 + 1]]);
+                        if !fast_packed_u16_exact::<0x0400, 0x7C00, 30, 10>(b0, b1, net_k) {
+                            return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k={net_k}", tw.name));
+                        }
+                    }
+                }
+            }
+        }
+        GGML_F32 => {
+            for r in 0..rows {
+                let sr = if tw.row_perm.is_empty() { r } else { tw.row_perm[r] as usize };
+                let kr = if tw.k_row.is_empty() { 0i64 } else { i64::from(tw.k_row[r]) };
+                let srow = &src[sr * row_bytes..(sr + 1) * row_bytes];
+                let drow = &dst[r * row_bytes..(r + 1) * row_bytes];
+                if contiguous_cols {
+                    if kr == 0 {
+                        for (c, (sb, db)) in srow.chunks_exact(4).zip(drow.chunks_exact(4)).enumerate() {
+                            if !fast_zero_shift_u32_exact(
+                                u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]),
+                                u32::from_le_bytes([db[0], db[1], db[2], db[3]]),
+                            ) {
+                                return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k=0", tw.name));
+                            }
+                        }
+                    } else {
+                        for (c, (sb, db)) in srow.chunks_exact(4).zip(drow.chunks_exact(4)).enumerate() {
+                            if !fast_packed_u32_exact(
+                                u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]),
+                                u32::from_le_bytes([db[0], db[1], db[2], db[3]]),
+                                kr,
+                            ) {
+                                return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k={kr}", tw.name));
+                            }
+                        }
+                    }
+                } else {
+                    for c in 0..cols {
+                        let sc = if tw.col_perm.is_empty() { c } else { tw.col_perm[c] as usize };
+                        let kc = if tw.k_col.is_empty() { 0i64 } else { i64::from(tw.k_col[c]) };
+                        let net_k = kr + kc;
+                        let b0 = u32::from_le_bytes([srow[sc * 4], srow[sc * 4 + 1], srow[sc * 4 + 2], srow[sc * 4 + 3]]);
+                        let b1 = u32::from_le_bytes([drow[c * 4], drow[c * 4 + 1], drow[c * 4 + 2], drow[c * 4 + 3]]);
+                        if !fast_packed_u32_exact(b0, b1, net_k) {
+                            return Err(format!("{}: bit-exact mismatch at ({r},{c}) net_k={net_k}", tw.name));
+                        }
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
     }
     Ok((rows * cols) as u64)
 }

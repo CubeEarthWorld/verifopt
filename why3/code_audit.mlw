@@ -897,3 +897,132 @@ module UniversalModalityAudit
   lemma invalid_modality_rejected :
     not (universal_cert_valid 4 2 1200 True True True True 1.0 0.050 0.012 0.0 0.0 0.0 0.0)
 end
+
+(* ========================================================================== *)
+(* Behavior-Preserving Optimization Proofs:                                   *)
+(*   1. Packed-Integer Bitwise Po2 Check <-> Field-Unpacked IEEE-754 Check    *)
+(*      for BF16 (M=7, emax=254), F16 (M=10, emax=30), F32 (M=23, emax=254)   *)
+(*   2. Zero-Shift Row Fast Path <-> General Strict Check                     *)
+(*   3. Fair Pareto 1D Greedy Step & Fair Imatrix Floor Invariants            *)
+(* ========================================================================== *)
+module PackedBitwisePo2OptimizationAudit
+  use int.Int
+  use real.RealInfix
+
+  predicate valid_fmt (exp_max mant_scale: int) =
+    (exp_max = 254 /\ mant_scale = 128) \/
+    (exp_max = 30  /\ mant_scale = 1024) \/
+    (exp_max = 254 /\ mant_scale = 8388608)
+
+  predicate ref_strict_elem_exact (s0 e0 m0 s1 e1 m1 k exp_max: int) =
+    not (e0 = exp_max + 1 \/ e1 = exp_max + 1) /\
+    (if e0 = 0 then (m0 = 0 /\ e1 = 0 /\ m1 = 0)
+     else (e1 = e0 + k /\ 1 <= e1 /\ e1 <= exp_max /\ m1 = m0 /\ s1 = s0))
+
+  let lemma packed_add_unique (a b m1 m2 scale: int)
+    requires { scale > 0 /\ 0 <= m1 < scale /\ 0 <= m2 < scale }
+    requires { a * scale + m1 = b * scale + m2 }
+    ensures  { a = b /\ m1 = m2 }
+  = assert { (a - b) * scale = m2 - m1 };
+    assert { -scale < m2 - m1 < scale };
+    assert { a = b }
+
+  lemma packed_mag_bounds :
+    forall e m scale emax: int.
+      scale > 0 -> 0 <= m < scale -> 0 <= e <= emax + 1 ->
+      (e = 0 /\ m = 0 <-> e * scale + m = 0) /\
+      (1 <= e <= emax <-> scale <= e * scale + m < (emax + 1) * scale)
+
+  (* Packed unsigned representation:
+       mag = e * mant_scale + m
+       bits = s * ((exp_max + 2) * mant_scale) + mag
+     For BF16: (254+2)*128 = 32768 = 2^15
+     For F16:  (30+2)*1024 = 32768 = 2^15
+     For F32:  (254+2)*8388608 = 2147483648 = 2^31 *)
+  let fast_packed_float_elem_exact
+      (s0 e0 m0 s1 e1 m1 k exp_max mant_scale: int) : bool
+    requires { valid_fmt exp_max mant_scale }
+    requires { 0 <= s0 <= 1 /\ 0 <= e0 <= exp_max + 1 /\ 0 <= m0 < mant_scale }
+    requires { 0 <= s1 <= 1 /\ 0 <= e1 <= exp_max + 1 /\ 0 <= m1 < mant_scale }
+    ensures  { result = True <-> ref_strict_elem_exact s0 e0 m0 s1 e1 m1 k exp_max }
+  = let sign_scale = (exp_max + 2) * mant_scale in
+    let mag0 = e0 * mant_scale + m0 in
+    let mag1 = e1 * mant_scale + m1 in
+    let b0 = s0 * sign_scale + mag0 in
+    let b1 = s1 * sign_scale + mag1 in
+    let one_exp = mant_scale in
+    let inf_exp = (exp_max + 1) * mant_scale in
+    if mag0 = 0 then begin
+      assert { e0 = 0 /\ m0 = 0 };
+      mag1 = 0
+    end else if mag0 < one_exp || mag0 >= inf_exp then begin
+      assert { e0 = 0 /\ m0 > 0 \/ e0 = exp_max + 1 };
+      false
+    end else if k < -exp_max || k > exp_max then begin
+      assert { e0 + k < 1 \/ e0 + k > exp_max };
+      false
+    end else begin
+      let delta_bits = k * mant_scale in
+      let mag_next = mag0 + delta_bits in
+      assert { 1 <= e0 <= exp_max };
+      assert { mag_next = (e0 + k) * mant_scale + m0 };
+      assert { b0 + delta_bits = s0 * sign_scale + mag_next };
+      if (one_exp <= mag_next) && (mag_next < inf_exp) && (b1 = b0 + delta_bits) then begin
+        assert { 0 <= mag_next < sign_scale };
+        assert { 0 <= mag1 < sign_scale };
+        packed_add_unique s0 s1 mag_next mag1 sign_scale;
+        packed_add_unique (e0 + k) e1 m0 m1 mant_scale;
+        true
+      end else
+        false
+    end
+
+  (* Zero-shift row fast path (k = 0): rejects subnormals/Inf/NaN, allows +/-0 sign flip, exact equality for normals *)
+  let fast_zero_shift_elem_exact
+      (s0 e0 m0 s1 e1 m1 exp_max mant_scale: int) : bool
+    requires { valid_fmt exp_max mant_scale }
+    requires { 0 <= s0 <= 1 /\ 0 <= e0 <= exp_max + 1 /\ 0 <= m0 < mant_scale }
+    requires { 0 <= s1 <= 1 /\ 0 <= e1 <= exp_max + 1 /\ 0 <= m1 < mant_scale }
+    ensures  { result = True <-> ref_strict_elem_exact s0 e0 m0 s1 e1 m1 0 exp_max }
+  = let sign_scale = (exp_max + 2) * mant_scale in
+    let mag0 = e0 * mant_scale + m0 in
+    let mag1 = e1 * mant_scale + m1 in
+    let b0 = s0 * sign_scale + mag0 in
+    let b1 = s1 * sign_scale + mag1 in
+    let one_exp = mant_scale in
+    let inf_exp = (exp_max + 1) * mant_scale in
+    if mag0 = 0 then begin
+      assert { e0 = 0 /\ m0 = 0 };
+      mag1 = 0
+    end else if (b0 = b1) && (one_exp <= mag0) && (mag0 < inf_exp) then begin
+      assert { 0 <= mag0 < sign_scale /\ 0 <= mag1 < sign_scale };
+      packed_add_unique s0 s1 mag0 mag1 sign_scale;
+      packed_add_unique e0 e1 m0 m1 mant_scale;
+      true
+    end else
+      false
+
+  (* 1D Pareto greedy convex-hull upgrade step preserves budget feasibility and error monotonicity *)
+  let pareto_1d_greedy_step
+      (cur_bytes budget_bytes d_bytes: int)
+      (cur_err d_err: real) : (bool, int, real)
+    requires { 0 <= cur_bytes <= budget_bytes /\ 0 < d_bytes }
+    requires { 0.0 <=. cur_err /\ 0.0 <. d_err /\ d_err <=. cur_err }
+    ensures  { let (ok, nb, ne) = result in
+               0 <= nb <= budget_bytes /\ 0.0 <=. ne /\ ne <=. cur_err /\
+               (ok = True  -> nb = cur_bytes + d_bytes /\ ne <. cur_err) /\
+               (ok = False -> nb = cur_bytes /\ ne = cur_err) }
+  = if cur_bytes + d_bytes <= budget_bytes then
+      (true, cur_bytes + d_bytes, cur_err -. d_err)
+    else
+      (false, cur_bytes, cur_err)
+
+  (* Fair imatrix regularization guarantees channel lower bound >= tau_fair * mean *)
+  let fair_imatrix_floor_step (raw_val mean_val eta tau_fair: real) : real
+    requires { 0.0 <=. raw_val /\ 0.0 <. mean_val }
+    requires { 0.0 <=. eta /\ eta <=. 1.0 /\ 0.0 <. tau_fair /\ tau_fair <=. 1.0 }
+    ensures  { 0.0 <. result /\ tau_fair *. mean_val <=. result }
+  = let shrunk = (1.0 -. eta) *. raw_val +. eta *. mean_val in
+    let fl = tau_fair *. mean_val in
+    if shrunk <. fl then fl else shrunk
+end
