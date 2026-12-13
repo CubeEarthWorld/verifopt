@@ -36,6 +36,10 @@ from diffusion_opt import (
     inspect_diffusion_target,
     optimize_diffusion_model,
 )
+from fair_dynamic_quant import (
+    DYNAMIC_QUANT_MODES,
+    run_fair_dynamic_quant,
+)
 from gaussian_splat_opt import (
     GS_LEVEL_PRESETS,
     inspect_3dgs_target,
@@ -64,7 +68,7 @@ from weight_store import (
 from why3_cert import _resolve_rust_checker, verify_disk_exact_rust, verify_disk_quant_rust
 
 PRODUCT_NAME = "VerifOpt"
-SDK_VERSION = "1.0.0"
+SDK_VERSION = "0.1.0"
 
 # Updated from full Why3 Z3 verification logs (`results/why3_universal_theorems.log`, `results/why3_universal_audit.log`)
 WHY3_THEOREMS_VALID = 1917
@@ -721,6 +725,7 @@ class OptimizeConfig:
     out_path: str
     level: int | str = 2
     storage_mode: str = "auto"
+    dynamic_quant: str = "off"
     target_bpw: float | None = None
     max_spectral_bound: float | None = None
     speed_gain_pct: float | None = None
@@ -755,9 +760,11 @@ class OptimizeConfig:
         lv = resolve_level_id(self.level)
         if self.storage_mode not in STORAGE_MODES:
             raise ValueError(f"Invalid storage_mode '{self.storage_mode}'. Valid: {STORAGE_MODES}")
+        if self.dynamic_quant not in DYNAMIC_QUANT_MODES:
+            raise ValueError(f"Invalid dynamic_quant '{self.dynamic_quant}'. Valid: {DYNAMIC_QUANT_MODES}")
         if self.target_bpw is not None:
             is_gs = Path(self.src_path).suffix.lower() in (".ply", ".vgs", ".spz")
-            lo_bpw, hi_bpw = (1.5, 16.0) if is_gs else (3.0, 8.5)
+            lo_bpw, hi_bpw = (1.5, 16.0) if is_gs else ((2.0, 16.0) if self.dynamic_quant != "off" else (3.0, 8.5))
             if not (lo_bpw <= float(self.target_bpw) <= hi_bpw):
                 raise ValueError(f"target_bpw must be in [{lo_bpw}, {hi_bpw}], got {self.target_bpw}")
         if self.max_spectral_bound is not None and float(self.max_spectral_bound) <= 0.0:
@@ -789,6 +796,7 @@ def resolve_effective_config(config: OptimizeConfig | dict[str, Any]) -> dict[st
         "level": lv,
         "level_name": lv_meta["name"],
         "storage_mode": cfg_obj.storage_mode,
+        "dynamic_quant": cfg_obj.dynamic_quant,
         "speed_mode": cfg_obj.speed_mode or lv_meta["speed_mode"],
         "use_v10_dual_mckp": bool(lv_meta["use_v10_dual_mckp"]),
         "use_dual_mckp": bool(lv_meta["use_v10_dual_mckp"]),
@@ -902,6 +910,29 @@ def optimize_model(
         res["certificate"] = cert_meta
         if cfg_obj.json_out:
             Path(cfg_obj.json_out).write_text(json.dumps(res, indent=2, default=str), encoding="utf-8")
+        return res
+
+    # Bonus mode: Domain-Fair Pareto-Frontier Dynamic Quantization (standalone or VerifOpt synergy)
+    if cfg_obj.dynamic_quant != "off":
+        res = run_fair_dynamic_quant(
+            src_path=cfg_obj.src_path,
+            out_path=cfg_obj.out_path,
+            mode=cfg_obj.dynamic_quant,
+            target_bpw=cfg_obj.target_bpw,
+            level=lv,
+            calib_mode=cfg_obj.calib_mode,
+            calib_file=cfg_obj.calib_file,
+            fair_fisher_floor=cfg_obj.fair_fisher_floor,
+            candidate_qtypes=cfg_obj.candidate_qtypes,
+            emb_min_bpw=cfg_obj.emb_min_bpw,
+            alignment=cfg_obj.alignment,
+            spec_out=cfg_obj.spec_out,
+            json_out=cfg_obj.json_out,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+        res["version"] = f"{PRODUCT_NAME} v{SDK_VERSION} (Dynamic Pareto: {cfg_obj.dynamic_quant})"
+        res["certificate"] = cert_meta
         return res
 
     # Map clean public speed_mode aliases to internal planner keys if supplied
@@ -1038,6 +1069,7 @@ def verify_model(
 
 
 __all__ = [
+    "DYNAMIC_QUANT_MODES",
     "MODALITY_LABELS",
     "OptimizeConfig",
     "PRODUCT_NAME",

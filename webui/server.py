@@ -31,8 +31,8 @@ from pathlib import Path
 from typing import Any
 
 # Clean unified product version metadata (shown in the header badge and certificates).
-VERIFOPT_ADOPTED_VERSION = "v1.0"
-VERIFOPT_ADOPTED_LABEL = "VerifOpt v1.0"
+VERIFOPT_ADOPTED_VERSION = "v0.1"
+VERIFOPT_ADOPTED_LABEL = "VerifOpt v0.1"
 
 WEBUI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = WEBUI_DIR.parent
@@ -636,6 +636,7 @@ class OptimizePayload(BaseModel):
     out_path: str
     level: int | str = 2
     storage_mode: str = "auto"
+    dynamic_quant: str = "off"
     target_bpw: float | None = None
     max_spectral_bound: float | None = None
     speed_gain_pct: float | None = None
@@ -704,6 +705,7 @@ def _build_cli_args(cfg: OptimizeConfig, lv: int) -> tuple[list[str], list[str]]
     if lv != d["level"]:
         a.extend(["--level", str(lv)])
     val("--storage-mode", "storage_mode")
+    val("--dynamic-quant", "dynamic_quant")
     val("--target-bpw", "target_bpw")
     val("--max-spectral-bound", "max_spectral_bound")
     val("--speed-gain-pct", "speed_gain_pct")

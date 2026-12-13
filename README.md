@@ -160,7 +160,11 @@ python src/verifopt_cli.py optimize path/to/input path/to/output --level 0
 python src/verifopt_cli.py optimize path/to/input path/to/output --level 2
 
 # Override target bit-width or storage format (packed / compat / vgs / ply)
-python src/verifopt_cli.py optimize path/to/input path/to/output --level 2 --target-bpw 4.5 --storage-mode auto
+python src/verifopt_cli.py optimize --src path/to/input --out path/to/output --level 2 --target-bpw 4.5 --storage-mode auto
+
+# Bonus: Domain-Fair Pareto Dynamic Quantization (standalone or VerifOpt synergy, equal JA/CJK/EN/Code/Math protection)
+python src/verifopt_cli.py optimize --src path/to/model.gguf --out path/to/out.gguf --dynamic-quant pareto --target-bpw 3.5
+python src/verifopt_cli.py optimize --src path/to/model.gguf --out path/to/out.gguf --dynamic-quant synergy --target-bpw 3.5
 
 # Standalone Zero-TCB Rust verification
 python src/verifopt_cli.py verify path/to/source path/to/optimized
@@ -181,6 +185,7 @@ result = optimize_model(
         level=2,                     # 0=Lossless, 1=Accuracy, 2=SpeedBal, 3=Turbo, 4=Ultra
         calib_mode="fair_intrinsic", # Zero external corpus (domain-fair default)
         storage_mode="auto",         # auto / packed / compat / vgs / ply
+        dynamic_quant="off",         # off / pareto / synergy (bonus fair Pareto dynamic quant)
     )
 )
 ```

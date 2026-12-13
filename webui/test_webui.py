@@ -159,7 +159,7 @@ def test_sysinfo(client: TestClient) -> None:
     assert r.status_code == 200
     data = r.json()
     assert data["product_name"] == "VerifOpt"
-    assert data["sdk_version"] == "1.0.0"
+    assert data["sdk_version"] == "0.1.0"
     assert data["adopted_version"] == server.VERIFOPT_ADOPTED_VERSION
     assert len(data["levels"]) == 5
     assert [lv["level"] for lv in data["levels"]] == [0, 1, 2, 3, 4]

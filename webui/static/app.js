@@ -45,6 +45,7 @@ const KIND_LABEL = {
 
 const DEFAULTS = {
   storage_mode: "auto",
+  dynamic_quant: "off",
   target_bpw: null,
   max_spectral_bound: null,
   speed_gain_pct: null,
@@ -353,12 +354,12 @@ function renderTelemetry() {
     return;
   }
 
-  $("champion-label").textContent = s.adopted_label || s.adopted_version || "VerifOpt v1.0";
+  $("champion-label").textContent = s.adopted_label || s.adopted_version || "VerifOpt v0.1";
   const osName = `${s.os?.system || ""} ${s.os?.machine || ""}`.trim() || "—";
   const footerSdk = $("footer-sdk");
   if (footerSdk) {
     footerSdk.replaceChildren(
-      el("span", {}, `SDK ${s.sdk_version || "1.0.0"}`),
+      el("span", {}, `SDK ${s.sdk_version || "0.1.0"}`),
       el("span", {}, osName),
       s.os?.python_version ? el("span", {}, `Python ${s.os.python_version}`) : null,
     );
@@ -875,6 +876,7 @@ function syncAdvancedControls() {
     if (node) node.value = v === null || v === undefined ? "" : String(v);
   };
   setVal("f-storage_mode", c.storage_mode ?? "auto");
+  setVal("f-dynamic_quant", c.dynamic_quant ?? "off");
   setVal("f-max_spectral_bound", c.max_spectral_bound);
   setVal("f-speed_gain_pct", c.speed_gain_pct);
   setVal("f-pp_weight", c.pp_weight);
@@ -1012,6 +1014,10 @@ function wireAdvancedControls() {
     state.cfg.storage_mode = e.target.value || "auto";
     if (!state.outPathCustom) syncSuggestedOutPath();
     syncOutHint();
+    changed();
+  });
+  $("f-dynamic_quant")?.addEventListener("change", (e) => {
+    state.cfg.dynamic_quant = e.target.value || "off";
     changed();
   });
   $("f-speed_mode").addEventListener("change", (e) => {

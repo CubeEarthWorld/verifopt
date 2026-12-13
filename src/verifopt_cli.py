@@ -21,6 +21,7 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from verifopt_sdk import (
+    DYNAMIC_QUANT_MODES,
     OptimizeConfig,
     STORAGE_MODES,
     get_system_info,
@@ -103,6 +104,7 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
         out_path=args.out,
         level=args.level,
         storage_mode=args.storage_mode,
+        dynamic_quant=args.dynamic_quant,
         target_bpw=args.target_bpw,
         max_spectral_bound=args.max_spectral_bound,
         speed_gain_pct=args.speed_gain_pct,
@@ -170,6 +172,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--out", required=True, help="Output model path")
     p_opt.add_argument("--level", default="2", help="Level 0..4 or lossless/accuracy/speedbal/turbo/ultra")
     p_opt.add_argument("--storage-mode", choices=list(STORAGE_MODES), default="auto", help="Output container/storage mode")
+    p_opt.add_argument(
+        "--dynamic-quant",
+        choices=list(DYNAMIC_QUANT_MODES),
+        default="off",
+        help="Bonus Fair Pareto Dynamic Quantization mode: off (default), pareto (standalone), or synergy (VerifOpt + Pareto)",
+    )
     p_opt.add_argument("--target-bpw", type=float, default=None, help="Target bits per weight/property")
     p_opt.add_argument("--max-spectral-bound", type=float, default=None)
     p_opt.add_argument("--speed-gain-pct", type=float, default=None)

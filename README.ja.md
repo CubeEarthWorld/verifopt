@@ -160,7 +160,11 @@ python src/verifopt_cli.py optimize path/to/input path/to/output --level 0
 python src/verifopt_cli.py optimize path/to/input path/to/output --level 2
 
 # 目標ビット幅や格納形式（packed / compat / vgs / ply）を指定
-python src/verifopt_cli.py optimize path/to/input path/to/output --level 2 --target-bpw 4.5 --storage-mode auto
+python src/verifopt_cli.py optimize --src path/to/input --out path/to/output --level 2 --target-bpw 4.5 --storage-mode auto
+
+# おまけ: ドメイン公平パレート Dynamic 量子化（単体 pareto / VerifOpt 相乗 synergy・日本語/多言語/コードを平等保護）
+python src/verifopt_cli.py optimize --src path/to/model.gguf --out path/to/out.gguf --dynamic-quant pareto --target-bpw 3.5
+python src/verifopt_cli.py optimize --src path/to/model.gguf --out path/to/out.gguf --dynamic-quant synergy --target-bpw 3.5
 
 # Rust Zero-TCB 単独検証
 python src/verifopt_cli.py verify path/to/source path/to/optimized
@@ -181,6 +185,7 @@ result = optimize_model(
         level=2,                     # 0=無劣化, 1=高精度, 2=バランス, 3=ターボ, 4=超軽量
         calib_mode="fair_intrinsic", # 外部コーパス不使用（ドメイン無差別公平）
         storage_mode="auto",         # auto / packed / compat / vgs / ply
+        dynamic_quant="off",         # off / pareto / synergy（おまけ：公平パレート Dynamic 量子化）
     )
 )
 ```
