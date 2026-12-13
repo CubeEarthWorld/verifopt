@@ -844,17 +844,17 @@ def run_fair_dynamic_quant(
     level_default_bpw = {0: 6.5, 1: 5.2, 2: 4.5, 3: 3.8, 4: 3.1}
     eff_bpw = float(target_bpw) if target_bpw is not None else level_default_bpw.get(int(level), 4.5)
 
-    # Full VerifOpt V12 + Dynamic Pareto Coordination path (CUDA causal LLMs when requested)
+    # Full VerifOpt + Dynamic Pareto Coordination path (CUDA causal LLMs when requested)
     if mode == "synergy" and enable_ldlq_synergy and not is_quant_input and torch.cuda.is_available():
-        _emit("synergy_v12", "VerifOpt V12 Synergy", 20.0, f"Running Cayley + Coupled LDLQ + Pareto Synergy at {eff_bpw:.2f} bpw")
-        from verif_pipeline_v12 import run_pipeline_v12
+        _emit("synergy_ldlq", "VerifOpt LDLQ Synergy", 20.0, f"Running Cayley + Coupled LDLQ + Pareto Synergy at {eff_bpw:.2f} bpw")
+        from verif_pipeline import run_pipeline
 
         syn_qtypes = list(candidate_qtypes) if candidate_qtypes else (
             ["iq3_s", "iq4_xs", "iq4_nl", "q4_K", "q5_K", "q6_K", "q8_0"]
             if eff_bpw < 4.5 else
             ["iq4_xs", "iq4_nl", "q4_K", "q5_K", "q6_K", "q8_0"]
         )
-        v12_res = run_pipeline_v12(
+        pipe_res = run_pipeline(
             src_path=src_p,
             out_path=out_p,
             level=int(level),
@@ -868,22 +868,22 @@ def run_fair_dynamic_quant(
         )
         ok_final, final_msg = _verify_gguf_integrity(out_p)
         if not ok_final:
-            raise RuntimeError(f"Synergy V12 output failed integrity check: {final_msg}")
+            raise RuntimeError(f"Synergy pipeline output failed integrity check: {final_msg}")
         elapsed_s = round(time.perf_counter() - t0, 2)
         out_bytes = out_p.stat().st_size
         src_bytes = src_p.stat().st_size
         result = {
             "modality": "llm",
-            "mode": "fair_dynamic_synergy_v12",
+            "mode": "fair_dynamic_synergy_ldlq",
             "dynamic_quant": mode,
-            "backend": "verifopt_v12_ldlq_synergy",
+            "backend": "verifopt_ldlq_synergy",
             "src_path": str(src_p),
             "out_path": str(out_p),
             "input_size_mib": round(src_bytes / (1024 * 1024), 2),
             "output_size_mib": round(out_bytes / (1024 * 1024), 2),
             "compression_ratio": round(src_bytes / max(out_bytes, 1), 3),
             "integrity": final_msg,
-            "synergy": {"pre_conditioner": "verifopt_v12_cayley_ldlq_e2e", "status": "applied", "v12": v12_res},
+            "synergy": {"pre_conditioner": "verifopt_cayley_ldlq_e2e", "status": "applied", "pipeline": pipe_res},
             "fairness": {
                 "calib_mode": calib_mode,
                 "fair_eta": float(fair_eta),
@@ -897,7 +897,7 @@ def run_fair_dynamic_quant(
             jp = Path(json_out)
             jp.parent.mkdir(parents=True, exist_ok=True)
             jp.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
-        _emit("done", "Complete", 100.0, f"Fair Dynamic Synergy V12 done in {elapsed_s:.1f}s")
+        _emit("done", "Complete", 100.0, f"Fair Dynamic Synergy LDLQ done in {elapsed_s:.1f}s")
         return result
 
     llama_q = resolve_llama_binary("llama-quantize", "VERIFOPT_LLAMA_QUANTIZE")
