@@ -9,7 +9,7 @@ Tests:
        - Diffusion Image (`models/diffusion/sd-turbo` real inspect + mini DiT pipeline optimize)
        - Diffusion LM (`models/diffusion/basil-1b` real inspect + mini Basil DuoDiT optimize)
        - 3DGS (`models/3dgs/verifopt_bench_scene.ply` real inspect + L0/L2 optimize + progress/cancel)
-  3. Zero user-facing `V12` / `V12 Capstone` / `_v12_` labels across WebUI, SDK, and CLI.
+  3. Zero user-facing `` / ` Capstone` / `_` labels across WebUI, SDK, and CLI.
 """
 from __future__ import annotations
 
@@ -281,7 +281,7 @@ def test_2_sdk_4modality_inspect_and_optimize() -> None:
 
 
 def test_3_zero_v_round_user_facing_labels() -> None:
-    forbidden = re.compile(r"\bV1[0-3]\b|V12 Capstone|_v12_", re.IGNORECASE)
+    forbidden = re.compile(r"\bV1[0-3]\b| Capstone|_", re.IGNORECASE)
 
     # 1. Static WebUI HTML / i18n / docs
     for rel in (
@@ -300,7 +300,7 @@ def test_3_zero_v_round_user_facing_labels() -> None:
     assert not forbidden.search(webui_server.VERIFOPT_ADOPTED_VERSION)
     assert not forbidden.search(webui_server.VERIFOPT_ADOPTED_LABEL)
     for lv_p in webui_server._recommended_output_paths(Path("models/demo.gguf")).values():
-        assert "_v12_" not in lv_p, f"Legacy _v12_ suffix in output path: {lv_p}"
+        assert "_" not in lv_p, f"Legacy _ suffix in output path: {lv_p}"
 
     # 3. SDK & CLI user-facing output
     assert PRODUCT_NAME == "VerifOpt" and SDK_VERSION == "1.0.0"
@@ -315,7 +315,7 @@ def test_3_zero_v_round_user_facing_labels() -> None:
     r_help = subprocess.run([sys.executable, str(SRC_DIR / "verifopt_cli.py"), "--help"], capture_output=True, text=True, check=True)
     assert not forbidden.search(r_help.stdout), f"Dev-round label in CLI --help: {r_help.stdout}"
 
-    print("[PASS] Test 3: ZERO user-facing V10/V11/V12/V13 labels across WebUI, SDK, and CLI!")
+    print("[PASS] Test 3: ZERO user-facing V13 labels across WebUI, SDK, and CLI!")
 
 
 def main() -> None:

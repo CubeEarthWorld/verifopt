@@ -1,5 +1,5 @@
 """
-VerifOpt V12 — Structure-Preserving SwiGLU Algorithms (`v12_structure_opt.py`).
+VerifOpt — Structure-Preserving SwiGLU Algorithms (`structure_opt.py`).
 
 Two mathematically principled, zero-graph-change, zero-layout-change SwiGLU optimizations
 (100% compatible with unmodified `llama.cpp`, strict IEEE-754 FP32 inside solves & gates):

@@ -1,5 +1,5 @@
 """
-VerifOpt V6 — True 2nd-Order Diagonal Output-Fisher Collector & Held-Out KLD Evaluator (`output_fisher.py`).
+VerifOpt — True 2nd-Order Diagonal Output-Fisher Collector & Held-Out KLD Evaluator (`output_fisher.py`).
 
 Computes the EXACT per-output-channel diagonal Output-Fisher for EVERY linear projection (and tied/untied
 `token_embd` / `output.weight`) with manual layer-boundary activation checkpointing (< 3.5 GB VRAM, < 2 GB RAM):
@@ -37,10 +37,10 @@ from weight_store import GGUFWeightStore, TensorSpec
 class LayeredWeightReader:
     """
     Reads FP32 tensors on demand from `store` with optional in-memory overrides:
-      - `gpu_u8_overrides[name] = (u8_gpu_tensor, qtype_str)` (V11 zero-H2D-copy GPU-resident quant bytes!)
+      - `gpu_u8_overrides[name] = (u8_gpu_tensor, qtype_str)` ( zero-H2D-copy GPU-resident quant bytes!)
       - `packed_overrides[name] = (raw_bytes, qtype_str)` (dequantized on GPU on the fly!)
       - `fp32_overrides[name] = cpu_or_gpu_tensor` (for updated F32 norms / biases / rotated weights)
-      - `weight_cache`: optional V11 `GPUWeightCache` eliminating repeated disk reads on <= 10 GiB models!
+      - `weight_cache`: optional  `GPUWeightCache` eliminating repeated disk reads on <= 10 GiB models!
     Zero multi-GB disk duplication across fixed-point rounds!
     """
 
@@ -498,7 +498,7 @@ def build_cached_val_ref(
     device: str | torch.device = "cuda",
 ) -> dict[str, Any]:
     """
-    V11 E2E Reference Cache (Why3 Module 29 `e2e_ref_cache_invariance`):
+     E2E Reference Cache (Why3 Module 29 `e2e_ref_cache_invariance`):
     Pre-uploads `w_lm_ref` ONCE (compact BF16 if BF16 src else FP32) and pre-norms `hr_ref_val`
     on GPU so Armijo validation trials perform ZERO disk reads and ZERO redundant reference norms!
     """
@@ -675,7 +675,7 @@ def collect_output_fisher(
     D = specs[topo.embd_key].shape[-1]
     n_tok_tot = float(n_c * T)
 
-    # V11 VRAM/RAM-adaptive layer checkpoints: exact FP32 for small synthetic tests (<= 128 MB),
+    #  VRAM/RAM-adaptive layer checkpoints: exact FP32 for small synthetic tests (<= 128 MB),
     # compact BF16 for real 1.7B-70B models (halves RAM/PCIe & prevents Windows pagefile thrash!).
     total_fp32_bytes = n_c * max(topo.n_layers, 1) * T * D * 4
     ckpt_fp32 = total_fp32_bytes <= (128 * 1024 * 1024)
@@ -941,133 +941,7 @@ def transport_gamma_linear(
 
 
 # ---------------------------------------------------------------------------
-# 7. V9 Embedding-Model 2nd-Order Cosine-Similarity Output-Fisher
+# 7.  Embedding-Model 2nd-Order Cosine-Similarity Output-Fisher
 # ---------------------------------------------------------------------------
-def collect_embedding_cosine_fisher(
-    reader: LayeredWeightReader,
-    graph: ArchGraph,
-    fwd_cfg: dict[str, Any],
-    chunks: torch.Tensor,
-    n_hutchinson: int = 8,
-    pooling: str = "mean",
-    microbatch: int = 2,
-    seed: int = 2029,
-    device: str = "cuda",
-) -> dict[str, Any]:
-    """
-    Exact unbiased 2nd-Order Cosine-Similarity Output-Fisher for Bi-Encoder / Embedding models
-    (NO LM-head cross-entropy required!).
-    For unit-normalized pooled embedding `u(x) = pool(H_L(x)) / ||pool(H_L(x))||_2`:
-        1 - cos(u(y + dy), u(y)) = 0.5 * ||J_{y->u} dy||_2^2 + O(||dy||^3)
-    Using Rademacher probes `z ~ {+1, -1}^D`, `E[(d <u, z> / d y_i)^2] = diag(J^T J)_i`!
-    """
-    topo = graph.topology
-    specs = reader.specs
-    n_c, T = chunks.shape
-    D = specs[topo.embd_key].shape[-1]
-    sc_by_l = {u.layer_id: u for u in graph.shortconv_units}
-    at_by_l = {u.layer_id: u for u in graph.attn_units}
-    sw_by_l = {u.layer_id: u for u in graph.swiglu_units}
-    rope_freqs = reader.read_fp32("rope_freqs.weight", device) if fwd_cfg["has_rope_freqs"] else None
-    rope_cache: dict[tuple[bool, int], tuple[torch.Tensor, torch.Tensor]] = {}
-    out_nw = reader.read_fp32(topo.output_norm_key, device) if topo.output_norm_key else None
-
-    # Forward pass saving layer checkpoints
-    ckpts_cpu: list[torch.Tensor] = []
-    with torch.no_grad():
-        w_emb = reader.read_fp32(topo.embd_key, device)
-        X = w_emb[chunks.to(device)].float()
-        del w_emb
-        for lid in range(topo.n_layers):
-            ckpts_cpu.append(X.to(torch.bfloat16).cpu())
-            sc_u, at_u, sw_u = sc_by_l.get(lid), at_by_l.get(lid), sw_by_l.get(lid)
-            lw = _load_layer_weights(reader, specs, topo, lid, sc_u, at_u, sw_u, device)
-            cos, sin, win = (None, None, 0)
-            if at_u is not None:
-                cos, sin, win = _get_layer_rope_and_swa(lid, T, at_u.head_dim, fwd_cfg, rope_freqs, rope_cache, device)
-            for b0 in range(0, n_c, max(microbatch, 4)):
-                b1 = min(b0 + max(microbatch, 4), n_c)
-                X[b0:b1], _ = _forward_layer_diff(X[b0:b1], lw, topo, sc_u, at_u, sw_u, cos, sin, win, fwd_cfg["rope_neox"])
-            del lw
-        X_fin_cpu = X.cpu()
-        del X
-
-    gen = torch.Generator(device=device).manual_seed(seed)
-    gamma_sum: dict[str, torch.Tensor] = {}
-
-    for _ in range(max(1, n_hutchinson)):
-        G_cur_cpu = torch.empty((n_c, T, D), dtype=torch.float32)
-        z_all = (torch.randint(0, 2, (n_c, D), generator=gen, device=device, dtype=torch.float32) * 2.0 - 1.0)
-        for b0 in range(0, n_c, microbatch):
-            b1 = min(b0 + microbatch, n_c)
-            xf = X_fin_cpu[b0:b1].to(device=device, dtype=torch.float32).requires_grad_(True)
-            with torch.enable_grad():
-                hn = rmsnorm_diff(xf, out_nw, topo.rms_eps, topo.norm_offset) if out_nw is not None else xf
-                pooled = hn[:, -1, :] if pooling == "last" else hn.mean(dim=1)
-                u = F.normalize(pooled, p=2, dim=-1)
-                scalar_obj = (u * z_all[b0:b1]).sum()
-                gx = torch.autograd.grad(scalar_obj, xf)[0]
-            G_cur_cpu[b0:b1] = gx.detach().cpu()
-
-        for lid in range(topo.n_layers - 1, -1, -1):
-            sc_u, at_u, sw_u = sc_by_l.get(lid), at_by_l.get(lid), sw_by_l.get(lid)
-            lw = _load_layer_weights(reader, specs, topo, lid, sc_u, at_u, sw_u, device)
-            cos, sin, win = (None, None, 0)
-            if at_u is not None:
-                cos, sin, win = _get_layer_rope_and_swa(lid, T, at_u.head_dim, fwd_cfg, rope_freqs, rope_cache, device)
-            x_layer_cpu = ckpts_cpu[lid]
-            for b0 in range(0, n_c, microbatch):
-                b1 = min(b0 + microbatch, n_c)
-                xin = x_layer_cpu[b0:b1].to(device=device, dtype=torch.float32).requires_grad_(True)
-                gout = G_cur_cpu[b0:b1].to(device=device, dtype=torch.float32)
-                with torch.enable_grad():
-                    xout, taps = _forward_layer_diff(xin, lw, topo, sc_u, at_u, sw_u, cos, sin, win, fwd_cfg["rope_neox"])
-                    tap_names = list(taps.keys())
-                    tap_tensors = [taps[k] for k in tap_names]
-                    grads = torch.autograd.grad(xout, [xin] + tap_tensors, grad_outputs=gout, allow_unused=True)
-                G_cur_cpu[b0:b1] = grads[0].detach().cpu() if grads[0] is not None else 0.0
-                for k, gt in zip(tap_names, grads[1:]):
-                    if gt is None:
-                        continue
-                    gsq = (gt.detach().float() ** 2).sum(dim=(0, 1)).cpu()
-                    if k not in gamma_sum:
-                        gamma_sum[k] = gsq
-                    else:
-                        gamma_sum[k] += gsq
-            del lw
-
-    denom = float(n_c * max(1, n_hutchinson))
-    gamma_out = {k: (v / denom).clamp(min=1e-18) for k, v in gamma_sum.items()}
-    return {"gamma": gamma_out, "n_seqs": int(n_c), "n_hutchinson": int(max(1, n_hutchinson)), "pooling": pooling}
 
 
-@torch.no_grad()
-def evaluate_embedding_cosine_drift(
-    cand_reader: LayeredWeightReader,
-    ref_reader: LayeredWeightReader,
-    graph: ArchGraph,
-    fwd_cfg: dict[str, Any],
-    chunks: torch.Tensor,
-    pooling: str = "mean",
-    device: str = "cuda",
-) -> dict[str, float]:
-    """Evaluate exact mean & max cosine distortion `1 - cos(u_cand, u_ref)` on pooled embeddings."""
-    topo = graph.topology
-    h_ref = run_streaming_final_hidden(ref_reader, graph, fwd_cfg, chunks, device=device).to(device)
-    h_cnd = run_streaming_final_hidden(cand_reader, graph, fwd_cfg, chunks, device=device).to(device)
-    if topo.output_norm_key:
-        nw_r = ref_reader.read_fp32(topo.output_norm_key, device)
-        nw_c = cand_reader.read_fp32(topo.output_norm_key, device)
-        h_ref = rmsnorm_diff(h_ref, nw_r, topo.rms_eps, topo.norm_offset)
-        h_cnd = rmsnorm_diff(h_cnd, nw_c, topo.rms_eps, topo.norm_offset)
-    p_ref = h_ref[:, -1, :] if pooling == "last" else h_ref.mean(dim=1)
-    p_cnd = h_cnd[:, -1, :] if pooling == "last" else h_cnd.mean(dim=1)
-    u_ref = F.normalize(p_ref, p=2, dim=-1)
-    u_cnd = F.normalize(p_cnd, p=2, dim=-1)
-    cos_sim = (u_ref * u_cnd).sum(dim=-1)
-    drift = (1.0 - cos_sim).clamp(min=0.0)
-    return {
-        "mean_cosine_sim": round(float(cos_sim.mean().item()), 6),
-        "mean_cosine_drift": round(float(drift.mean().item()), 6),
-        "max_cosine_drift": round(float(drift.max().item()), 6),
-    }

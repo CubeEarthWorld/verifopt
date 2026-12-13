@@ -1,5 +1,5 @@
 """
-VerifOpt V12 — Comprehensive Capstone Unit, SDK, CLI, Cross-Platform & Structure-Opt Test Suite (`test_v12.py`).
+VerifOpt — Comprehensive Capstone Unit, SDK, CLI, Cross-Platform & Structure-Opt Test Suite (`test_pipeline.py`).
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ if str(SRC_DIR) not in sys.path:
 
 from coupled_ldlq_q8k import coupled_ldlq_quantize_and_pack_gpu
 from ggml_codec import dequantize_gpu
-from v12_structure_opt import (
+from structure_opt import (
     compute_sibling_bilinear_target,
     measure_swiglu_row_bilinear_mse,
     permute_packed_ggml_rows,
@@ -63,7 +63,7 @@ def _make_tiny_swiglu_weights(d: int = 256, i_ff: int = 512, seed: int = 123) ->
 
 def _write_tiny_gguf(path: Path, tensors: dict[str, torch.Tensor], d: int = 256) -> Path:
     w = GGUFWriter(str(path), "llama")
-    w.add_name("tiny-v12-test")
+    w.add_name("tiny-fmt-test")
     w.add_block_count(1)
     w.add_embedding_length(d)
     w.add_head_count(4)
@@ -190,13 +190,13 @@ def test_2_algo_b_quad_aligned_swiglu_perm() -> None:
 
 def test_3_sdk_sysinfo_and_6format_inspect() -> None:
     si = get_system_info()
-    assert si["sdk_version"] == "1.0.0"
+    assert si["sdk_version"] == "0.1.0"
     assert si["os"]["system"] in ("Windows", "Linux", "Darwin")
     assert set(si["supported_formats"]) >= {"gguf", "safetensors", "safetensors_sharded", "mlx", "pytorch", "npz"}
     assert len(si["levels"]) == 5
     assert si["why3"]["axioms"] == 0 and si["why3"]["total_valid"] >= 1800
 
-    with tempfile.TemporaryDirectory(prefix="v12_fmt_") as td:
+    with tempfile.TemporaryDirectory(prefix="fmt_") as td:
         td_p = Path(td)
         gguf_t = _make_tiny_swiglu_weights()
         hf_t = _make_hf_weights()
@@ -272,7 +272,7 @@ def test_3_sdk_sysinfo_and_6format_inspect() -> None:
 
 
 def test_4_config_levels_progress_cancel_and_verify() -> None:
-    with tempfile.TemporaryDirectory(prefix="v12_opt_") as td:
+    with tempfile.TemporaryDirectory(prefix="opt_") as td:
         td_p = Path(td)
         gguf_t = _make_tiny_swiglu_weights()
         src_gguf = _write_tiny_gguf(td_p / "src.gguf", gguf_t)
@@ -283,7 +283,7 @@ def test_4_config_levels_progress_cancel_and_verify() -> None:
             eff = resolve_effective_config(OptimizeConfig(src_path=str(src_gguf), out_path=str(out_l0), level=lv))
             assert eff["level"] == lv
         eff_hi = resolve_effective_config(OptimizeConfig(src_path=str(src_gguf), out_path=str(out_l0), level=2, target_bpw=7.5))
-        assert eff_hi["target_bpw"] == 7.5 and eff_hi["use_v10_dual_mckp"] is False
+        assert eff_hi["target_bpw"] == 7.5 and eff_hi["use_dual_mckp"] is False
 
         # Invalid target_bpw rejected cleanly
         try:
@@ -332,10 +332,10 @@ def test_5_cli_and_cross_platform_hygiene() -> None:
         capture_output=True, text=True, check=True,
     )
     d1 = json.loads(r1.stdout)
-    assert d1["sdk_version"] == "1.0.0" and "levels" in d1
+    assert d1["sdk_version"] == "0.1.0" and "levels" in d1
 
     # 5b. CLI inspect --json on synthetic GGUF
-    with tempfile.TemporaryDirectory(prefix="v12_cli_") as td:
+    with tempfile.TemporaryDirectory(prefix="cli_") as td:
         p = _write_tiny_gguf(Path(td) / "cli_tiny.gguf", _make_tiny_swiglu_weights())
         r2 = subprocess.run(
             [sys.executable, str(SRC_DIR / "verifopt_cli.py"), "inspect", str(p), "--json"],
@@ -344,9 +344,9 @@ def test_5_cli_and_cross_platform_hygiene() -> None:
         d2 = json.loads(r2.stdout)
         assert d2["format"] == "gguf" and d2["n_layers"] == 1
 
-    # 5c. Cross-platform check: ZERO hardcoded Windows drive paths in V12 SDK / CLI / Pipeline / StructureOpt
+    # 5c. Cross-platform check: ZERO hardcoded Windows drive paths in  SDK / CLI / Pipeline / StructureOpt
     win_drive_pat = re.compile(r"""["'][A-Za-z]:[\\/]""")
-    for fname in ("verifopt_sdk.py", "verifopt_cli.py", "verif_pipeline_v12.py", "v12_structure_opt.py"):
+    for fname in ("verifopt_sdk.py", "verifopt_cli.py", "verif_pipeline.py", "structure_opt.py"):
         txt = (SRC_DIR / fname).read_text(encoding="utf-8")
         hits = win_drive_pat.findall(txt)
         assert not hits, f"Hardcoded drive path found in {fname}: {hits}"
@@ -359,7 +359,7 @@ def main() -> None:
     test_3_sdk_sysinfo_and_6format_inspect()
     test_4_config_levels_progress_cancel_and_verify()
     test_5_cli_and_cross_platform_hygiene()
-    print("\nALL V12 TESTS PASSED (5/5)!")
+    print("\nALL  TESTS PASSED (5/5)!")
 
 
 if __name__ == "__main__":

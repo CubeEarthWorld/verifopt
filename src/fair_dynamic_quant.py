@@ -15,7 +15,7 @@ with VerifOpt's lossless gauge/outlier pre-conditioning:
          be starved during quantization.
   - Two operating modes (exposed via `--dynamic-quant` / `OptimizeConfig.dynamic_quant`):
       * `pareto`  : Standalone Fair Pareto Dynamic Quantization.
-      * `synergy` : Composes VerifOpt lossless Po2 gauge pre-conditioning (`optimize_model_v3`)
+      * `synergy` : Composes VerifOpt lossless Po2 gauge pre-conditioning (`optimize_model`)
                     followed by Fair Pareto Dynamic Quantization for synergistic outlier reduction
                     and Pareto-optimal bit allocation.
   - Uses `llama-quantize` (+ `llama-imatrix`) when available for full GGML bit-width coverage
@@ -44,9 +44,9 @@ from gguf import GGMLQuantizationType
 
 from arch_graph import ModelTopology, build_arch_graph
 from fair_calib import _FAIR_BALANCED_SEGMENTS, fair_floor_fisher
-from ggml_codec import GGML_SPECS, V4_PACKABLE_QTYPES, sim_quant_mse
+from ggml_codec import GGML_SPECS, PACKABLE_QTYPES, sim_quant_mse
 from mckp_planner import InfeasibleBudgetError, topological_sensitivity, write_tensor_type_file
-from weight_store import GGUFWeightStore, fast_index_gguf, load_imatrix_v3, open_weight_store
+from weight_store import GGUFWeightStore, fast_index_gguf, load_imatrix, open_weight_store
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -589,7 +589,7 @@ def _quantize_native_gguf(
     device: str = "cpu",
 ) -> None:
     """Pure-Python GGUF writer fallback using `ggml_codec` when `llama-quantize` is unavailable."""
-    from verif_pipeline_v7 import _write_state_to_gguf_v7
+    from verif_pipeline_core import _write_state_to_gguf
 
     with open_weight_store(src_path) as store:
         specs = store.specs()
@@ -598,9 +598,9 @@ def _quantize_native_gguf(
         for name in specs:
             state[name] = store.read_tensor_fp32(name, device=device)
             qt = alloc.get(name)
-            if qt in V4_PACKABLE_QTYPES:
+            if qt in PACKABLE_QTYPES:
                 eff_alloc[name] = qt
-        _write_state_to_gguf_v7(
+        _write_state_to_gguf(
             src_path=src_path,
             out_path=out_path,
             state_fp32=state,
@@ -632,7 +632,7 @@ def run_fair_dynamic_quant(
 
     Modes:
       - `pareto`  : Standalone Fair Pareto Dynamic Quantization (pure accuracy-vs-size frontier).
-      - `synergy` : Composes VerifOpt lossless Po2 gauge pre-conditioning (`optimize_model_v3`)
+      - `synergy` : Composes VerifOpt lossless Po2 gauge pre-conditioning (`optimize_model`)
                     before Fair Pareto Dynamic Quantization for synergistic outlier smoothing.
     """
     if mode not in ("pareto", "synergy"):
@@ -683,7 +683,7 @@ def run_fair_dynamic_quant(
 
     # Pure-Python fallback cannot pack sub-3-bit IQ2 types directly
     if not use_llama_q:
-        eff_cands = [q for q in eff_cands if q in V4_PACKABLE_QTYPES or q == "bf16"]
+        eff_cands = [q for q in eff_cands if q in PACKABLE_QTYPES or q == "bf16"]
 
     work_src = src_p
     synergy_info: dict[str, Any] | None = None
@@ -696,10 +696,10 @@ def run_fair_dynamic_quant(
         # Synergy Stage 1: VerifOpt lossless Po2 gauge equilibration (outlier smoothing, 0 error!)
         if mode == "synergy" and not is_quant_input:
             _emit("synergy_prep", "VerifOpt Pre-Condition", 15.0, "Applying lossless Po2 gauge equilibration")
-            from verif_opt_v3 import optimize_model_v3
+            from verif_opt import optimize_model
 
             cond_p = tmp_p / f"{src_p.stem}_conditioned.gguf"
-            synergy_res = optimize_model_v3(
+            synergy_res = optimize_model(
                 src_path=src_p,
                 dst_path=cond_p,
                 mode="bf16_lossless_po2",
@@ -737,7 +737,7 @@ def run_fair_dynamic_quant(
                 calib_file=calib_file,
             )
             if imatrix_info is not None and fair_imatrix_path.exists():
-                imatrix_map = load_imatrix_v3(fair_imatrix_path, device="cpu")
+                imatrix_map = load_imatrix(fair_imatrix_path, device="cpu")
 
         # Stage 3: Per-Tensor Sensitivity Profiling + Exact 1D Pareto-Frontier Allocation
         _emit("plan", "Pareto Planner", 55.0, f"Solving accuracy-vs-size Pareto frontier at {eff_bpw:.2f} bpw")

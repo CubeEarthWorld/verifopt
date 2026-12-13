@@ -399,7 +399,7 @@ def test_job_lifecycle_sse_and_certificate(client: TestClient, tmp_path: Path, m
     def fake_optimize(cfg, progress_cb=None, cancel_event=None):
         if progress_cb:
             progress_cb({"stage": "inspect", "stage_label": "Inspect", "pct": 10.0, "elapsed_s": 0.05, "eta_s": 0.4, "message": "Indexing", "metrics": {}})
-            progress_cb({"stage": "gauge_v3", "stage_label": "Gauge", "pct": 70.0, "elapsed_s": 0.12, "eta_s": 0.05, "message": "Optimizing", "metrics": {}})
+            progress_cb({"stage": "gauge", "stage_label": "Gauge", "pct": 70.0, "elapsed_s": 0.12, "eta_s": 0.05, "message": "Optimizing", "metrics": {}})
         shutil.copyfile(cfg.src_path, cfg.out_path)
         if progress_cb:
             progress_cb({"stage": "done", "stage_label": "Complete", "pct": 100.0, "elapsed_s": 0.18, "eta_s": 0.0, "message": "Done", "metrics": {}})
@@ -549,8 +549,8 @@ def test_cross_platform_and_i18n_audit() -> None:
         assert not drive_pat.search(txt), f"Hardcoded Windows drive path found in {p}"
         assert "C:\\Users" not in txt and "C:/Users" not in txt, f"Hardcoded user path in {p}"
 
-    # 3b. Zero user-facing V12 / V12 Capstone / _v12_ labels in UI assets & server metadata
-    forbidden = re.compile(r"\bV1[0-3]\b|V12 Capstone|_v12_", re.IGNORECASE)
+    # 3b. Zero user-facing  /  Capstone / _ labels in UI assets & server metadata
+    forbidden = re.compile(r"\bV1[0-3]\b|Capstone", re.IGNORECASE)
     assert not forbidden.search(server.VERIFOPT_ADOPTED_VERSION)
     assert not forbidden.search(server.VERIFOPT_ADOPTED_LABEL)
     for p in (

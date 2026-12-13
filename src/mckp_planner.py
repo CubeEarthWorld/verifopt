@@ -1,7 +1,7 @@
 """
-VerifOpt V3 — Exact 2D Latency-and-Size Pure Heap-MCKP Planner (`mckp_planner.py`).
+VerifOpt — Exact 2D Latency-and-Size Pure Heap-MCKP Planner (`mckp_planner.py`).
 
-First-principles bit allocator (ZERO Unsloth-specific recipe code, ZERO hardcoded layer counts!):
+First-principles bit allocator (ZERO vendor-specific recipe code, ZERO hardcoded layer counts!):
   - Uses exact unified GPU GGML simulator (`ggml_codec.py`, fixes B12).
   - Uses empirical GPU hardware profile (`hw_calibrator.py`) + decode active-read duty factor alpha_l.
   - Analytical tied `token_embd` importance injection (`output_norm^2` / `token_embd_norm^2`).
@@ -31,9 +31,9 @@ import torch
 from arch_graph import ModelTopology, build_arch_graph
 from ggml_codec import GGML_SPECS, sim_quant_dequant_gpu, sim_quant_mse
 from hw_calibrator import load_or_calibrate
-from hw_calibrator_v10 import classify_tensor_shape
+from hw_calibrator_shapes import classify_tensor_shape
 from spectral_bounds import spectral_norm_power_iter
-from weight_store import GGUFWeightStore, load_imatrix_v3, open_weight_store
+from weight_store import GGUFWeightStore, load_imatrix, open_weight_store
 
 
 class InfeasibleBudgetError(RuntimeError):
@@ -49,15 +49,11 @@ SPEED_PRESETS = {
     "balanced": 0.35,
     "fast": 0.50,
     "turbo": 1.50,
-    "v5_balanced": 0.35,
-    "v5_fast": 0.50,
-    "v6_balanced": 0.75,
-    "v6_fast": 0.85,
-    "v7_balanced": 1.15,
-    "v7_fast": 0.85,
-    "v9_ultra": 0.45,
-    "v10_speedbal": 1.40,
-    "v10_turbo": 3.00,
+    "latency_balanced": 1.15,
+    "latency_fast": 0.85,
+    "ultra": 0.45,
+    "speedbal": 1.40,
+    "speed_turbo": 3.00,
 }
 
 # Fallback empirical Blackwell GB203 rates (used only if hw_profile json missing & llama-bench absent)
@@ -135,7 +131,7 @@ def tensor_latency_us(
     return max(w_tg * tg_us + w_pp * pp_us, 0.0)
 
 
-def tensor_latency_v10(
+def tensor_latency(
     nbytes: float,
     numel: int,
     out_dim: int,
@@ -148,7 +144,7 @@ def tensor_latency_v10(
     pp_weight: float = 0.25,
 ) -> tuple[float, float, float, str]:
     """
-    V10 Shape-Exact GPU Latency Evaluator using `hw_profile_v10_shapes.json`!
+     Shape-Exact GPU Latency Evaluator using `hw_profile_shapes_map.json`!
     Returns `(composite_lat_us, tg_us, pp_us, shape_regime)`.
     `pp_us` is scaled by `50.0 * pp_weight` (matching the physical ~50:1 per-token tg/pp ratio
     on Blackwell) so `pp_weight=0.25` directly balances `tg128` and `pp512` acceleration!
@@ -390,7 +386,7 @@ def solve_mckp_2d(
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """
     Exact 2D Latency-and-Size Pure Heap-MCKP Solver with Hard Feasibility Guard (fixes B13 & B14!)
-    and V5 optional `--max-spectral-bound` worst-case per-tensor spectral error cap.
+    and  optional `--max-spectral-bound` worst-case per-tensor spectral error cap.
     - `speed_beta`: physical BW-normalized latency weight (`lam = speed_beta * bw_scale_bytes_per_us`).
     - `target_lat_us`: optional hard decode+prefill latency ceiling in µs (solved via 18-step dual bisection!).
     - `max_spectral_bound`: optional hard cap on per-tensor worst-case `spec_err_max` (||dW||_2 * ||x||_{2,max}).
@@ -653,7 +649,7 @@ def _primal_polish_2d(
     target_tg_us: float | None = None,
 ) -> tuple[dict[str, dict[str, Any]], float, float, float]:
     """
-    V10 2D Latency-Aware Primal Swap Polish:
+     2D Latency-Aware Primal Swap Polish:
     Closes discrete Lagrangian duality gap while strictly maintaining:
       tot_b <= budget_bytes, tot_l <= target_lat_us, and (if set) tot_tg <= target_tg_us!
     """
@@ -776,7 +772,7 @@ def solve_mckp_2d_dual_bisection(
     max_lambda_mult: float = 40.0,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """
-    VerifOpt V10 Exact 2D Latency-Constrained Lagrangian Dual-Bisection Pure Heap-MCKP Solver!
+    VerifOpt Exact 2D Latency-Constrained Lagrangian Dual-Bisection Pure Heap-MCKP Solver!
 
     Solves:
         min  sum_l E_{l, q_l}
@@ -791,7 +787,7 @@ def solve_mckp_2d_dual_bisection(
          lower convex hull + O(N log N) active-edge max-heap.
       4. 2D Latency-Aware Primal Swap Polish closing discrete Lagrangian duality gaps!
     """
-    assert len(items) > 0, "No quantizable tensors supplied to V10 Dual-Bisection MCKP!"
+    assert len(items) > 0, "No quantizable tensors supplied to  Dual-Bisection MCKP!"
     if max_spectral_bound is not None:
         filtered = []
         for it in items:
@@ -958,7 +954,7 @@ def solve_mckp_2d_dual_bisection(
     pred_pp_gain = (ref_q4k_pp / max(tot_pp, 1e-6) - 1.0) * 100.0 if (ref_q4k_pp > 0 and tot_pp > 0) else 0.0
 
     summary = {
-        "solver": "v10_dual_bisection_2d_mckp",
+        "solver": "dual_bisection_2d_mckp",
         "target_bpw": target_bpw,
         "achieved_bpw": round(achieved_bpw, 4),
         "min_feasible_bpw": round(min_bpw, 4),
@@ -1000,12 +996,12 @@ def build_tensor_options(
     embd_uniq_ids: torch.Tensor | None = None,
     embd_uniq_grad_sq: torch.Tensor | None = None,
     ldlq_gain_scale: float = 1.0,
-    hw_profile_v10: dict[str, Any] | None = None,
+    hw_profile_shapes: dict[str, Any] | None = None,
     pp_weight: float = 0.25,
 ) -> dict[str, Any]:
     """
-    Evaluate exact GGML quantization errors, calibrated latencies, optional V5 GPU spectral-norm
-    perturbation bounds, AND optional V6 True 2nd-Order Output-Fisher KLD proxy for one tensor (hot in VRAM!):
+    Evaluate exact GGML quantization errors, calibrated latencies, optional  GPU spectral-norm
+    perturbation bounds, AND optional  True 2nd-Order Output-Fisher KLD proxy for one tensor (hot in VRAM!):
         E_{l,q} = 0.5 * sum_i gamma_{l,i} * sum_j imp_j * (W_{l,i,j} - W_hat_{l,i,j})^2
     For tied `token_embd`, adds exact sparse input-embedding lookup Fisher:
         + 0.5 * sum_{u in uniq} sum_j G_{u,j}^2 * (W_{u,j} - W_hat_{u,j})^2
@@ -1063,10 +1059,10 @@ def build_tensor_options(
         if in_dim % spec.block_size != 0:
             continue
         nbytes = (numel // spec.block_size) * spec.type_size
-        if hw_profile_v10 is not None:
-            lat_us, tg_us, pp_us, shape_regime = tensor_latency_v10(
+        if hw_profile_shapes is not None:
+            lat_us, tg_us, pp_us, shape_regime = tensor_latency(
                 float(nbytes), numel, out_dim, in_dim, name, qn, alpha_l,
-                topo.tied_embeddings, hw_profile_v10, pp_weight=pp_weight,
+                topo.tied_embeddings, hw_profile_shapes, pp_weight=pp_weight,
             )
         else:
             lat_us = tensor_latency_us(float(nbytes), numel, qn, alpha_l, hw_qtypes)
@@ -1167,10 +1163,10 @@ def build_tensor_options(
     # Always record exact q4_K reference latency invariant to emb_min_bpw / disabled_qtypes
     q4k_spec = GGML_SPECS["q4_K"]
     q4k_nb = float((numel // q4k_spec.block_size) * q4k_spec.type_size) if (in_dim % q4k_spec.block_size == 0) else float(numel * 4.5 / 8.0)
-    if hw_profile_v10 is not None:
-        ref_q4k_lat_us, ref_q4k_tg_us, ref_q4k_pp_us, _ = tensor_latency_v10(
+    if hw_profile_shapes is not None:
+        ref_q4k_lat_us, ref_q4k_tg_us, ref_q4k_pp_us, _ = tensor_latency(
             q4k_nb, numel, out_dim, in_dim, name, "q4_K", alpha_l,
-            topo.tied_embeddings, hw_profile_v10, pp_weight=pp_weight,
+            topo.tied_embeddings, hw_profile_shapes, pp_weight=pp_weight,
         )
     else:
         ref_q4k_lat_us = tensor_latency_us(q4k_nb, numel, "q4_K", alpha_l, hw_qtypes)
@@ -1192,10 +1188,10 @@ def score_raw_items(
 ) -> list[dict[str, Any]]:
     """
     Score candidate `(tensor, qtype)` options for 2D Pure Heap-MCKP:
-      - `use_fisher=True` (V6): Pure 2nd-Order Output-Fisher KLD objective (ZERO hardcoded layer-sensitivity priors!):
+      - `use_fisher=True` (): Pure 2nd-Order Output-Fisher KLD objective (ZERO hardcoded layer-sensitivity priors!):
             w_err = scale * E_{l, q}^{Fisher}   (exact nats/token scaled uniformly for numerical precision)
         Optional mild spectral blend if `spectral_blend > 0`.
-      - `use_fisher=False` (V3/V4/V5): Exact backward-compatible variance-aware blended objective.
+      - `use_fisher=False` (): Exact backward-compatible variance-aware blended objective.
     """
     if use_fisher and all(it.get("has_fisher", False) for it in raw_items):
         # Uniform global scale (preserves exact physical Fisher KLD ratios across ALL tensors with ZERO distortion!)
@@ -1334,7 +1330,7 @@ def plan_from_gguf(
         meta = store.metadata()
         graph = build_arch_graph(specs, meta)
         topo = graph.topology
-        imap = load_imatrix_v3(imatrix_path, device=device) if imatrix_path else {}
+        imap = load_imatrix(imatrix_path, device=device) if imatrix_path else {}
 
         raw_items: list[dict[str, Any]] = []
         for name, sp in specs.items():
@@ -1370,7 +1366,7 @@ def plan_from_gguf(
     summary["speed_beta"] = beta
     summary["spec_file"] = str(out_spec_path)
     print(
-        f"[MCKP V3] {topo.arch} ({topo.n_layers}L, tied={topo.tied_embeddings}) | "
+        f"[MCKP ] {topo.arch} ({topo.n_layers}L, tied={topo.tied_embeddings}) | "
         f"target={target_bpw:.2f} -> achieved={summary['achieved_bpw']:.3f} bpw ({summary['est_weight_mib']:.1f} MiB) | "
         f"lat={summary['est_composite_lat_us']:.0f} us | {summary['elapsed_s']}s | dist={summary['distribution']}"
     )
@@ -1381,7 +1377,7 @@ def plan_from_gguf(
 
 
 def main():
-    p = argparse.ArgumentParser(description="VerifOpt V3 2D Latency-and-Size Pure Heap-MCKP Planner")
+    p = argparse.ArgumentParser(description="VerifOpt 2D Latency-and-Size Pure Heap-MCKP Planner")
     p.add_argument("--src", required=True)
     p.add_argument("--out-file", required=True)
     p.add_argument("--imatrix", default=None)
@@ -1403,7 +1399,7 @@ def main():
             json_out=args.json_out,
         )
     except InfeasibleBudgetError as exc:
-        print(f"[MCKP V3 ERROR] {exc}", file=sys.stderr)
+        print(f"[MCKP  ERROR] {exc}", file=sys.stderr)
         raise SystemExit(2)
 
 

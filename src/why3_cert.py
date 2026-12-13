@@ -1,5 +1,5 @@
 """
-VerifOpt V3 — Zero-TCB Formal Certificate Generator, Binary .vcert Writer & Multi-Backend Verifier.
+VerifOpt — Zero-TCB Formal Certificate Generator, Binary .vcert Writer & Multi-Backend Verifier.
 
 Fixes all V2 soundness & portability bugs:
   - B3: Checked i64 + min_k <= max_k + parametric exp_max in {30, 254}.
@@ -82,20 +82,9 @@ def _smt_real_exact(x: float) -> str:
     return f"(/ {p}.0 {q}.0)"
 
 
-def _why3_real_exact(x: float) -> str:
-    """Exact dyadic rational syntax for Why3 RealInfix (zero truncation error!)."""
-    if not _finite(x):
-        return "(1.0 /. 0.0)"
-    xf = float(x)
-    if xf == 0.0:
-        return "0.0"
-    p, q = xf.as_integer_ratio()
-    if p < 0:
-        return f"(-. ({abs(p)}.0 /. {q}.0))" if q != 1 else f"(-. {abs(p)}.0)"
-    return f"({p}.0 /. {q}.0)" if q != 1 else f"{p}.0"
 
 
-def _extract_v3_records(layer_certs: list[dict]) -> tuple[list[dict], list[dict]]:
+def _extract_records(layer_certs: list[dict]) -> tuple[list[dict], list[dict]]:
     """
     Split layer_certs cleanly into:
       - layers: 1 record per layer (1x MSE reduction, ortho_err, q8k_ratio, fwd_err — fixes B5 & B20)
@@ -241,60 +230,13 @@ def write_vcert_binary(
 # ---------------------------------------------------------------------------
 # Tier-1 Verifiers: Rust Reflection + Native Z3 (Exact Rationals!) + Why3
 # ---------------------------------------------------------------------------
-def generate_layer_certificates_mlw(layer_certs: list[dict], out_path: Path) -> None:
-    """Emit a Why3 module with exact dyadic rationals (zero float truncation!)."""
-    layers, tensors = _extract_v3_records(layer_certs)
-    lines = [
-        "(* Auto-generated Per-Layer Formal Optimization Certificates (VerifOpt V3) *)",
-        "module VerifOptV3LayerCertificates",
-        "  use int.Int",
-        "  use real.RealInfix",
-        "",
-    ]
-    if not layers or not tensors:
-        lines.append("  goal nonempty_optimization_required : false\n")
-    for idx, t in enumerate(tensors):
-        sub_ok = "true" if not t["has_subnormal"] else "false"
-        nf_ok = "true" if not t["has_nonfinite"] else "false"
-        em = t["exp_max"]
-        lines.append(
-            f"  goal tensor_{idx}_l{t['layer']}_{t['tag']}_exp_safe :\n"
-            f"    {sub_ok} /\\ {nf_ok} /\\ ({em} = 30 \\/ {em} = 254) /\\ "
-            f"1 <= {t['min_e']} /\\ {t['min_e']} <= {t['max_e']} /\\ {t['max_e']} <= {em} /\\ "
-            f"(-{em}) <= ({t['min_k']}) /\\ ({t['min_k']}) <= ({t['max_k']}) /\\ ({t['max_k']}) <= {em} /\\ "
-            f"1 <= {t['min_e']} + ({t['min_k']}) /\\ {t['max_e']} + ({t['max_k']}) <= {em}\n"
-        )
-    tot_b = 0.0
-    tot_a = 0.0
-    for l in layers:
-        lid = l["layer"]
-        tot_b += l["mse_before"]
-        tot_a += l["mse_after"]
-        ok_fin = all(_finite(l[k]) for k in ("fwd_err", "fwd_tol", "ortho_err", "ortho_tol", "q8k_ratio", "q8k_tol", "mse_before", "mse_after"))
-        if not ok_fin or l["n_tensors"] <= 0:
-            lines.append(f"  goal layer_{lid}_certified : false\n")
-        else:
-            lines.append(
-                f"  goal layer_{lid}_certified :\n"
-                f"    0.0 <=. {_why3_real_exact(l['fwd_err'])} /\\ {_why3_real_exact(l['fwd_err'])} <=. {_why3_real_exact(l['fwd_tol'])} /\\ "
-                f"0.0 <=. {_why3_real_exact(l['ortho_err'])} /\\ {_why3_real_exact(l['ortho_err'])} <=. {_why3_real_exact(l['ortho_tol'])} /\\ "
-                f"0.0 <=. {_why3_real_exact(l['q8k_ratio'])} /\\ {_why3_real_exact(l['q8k_ratio'])} <=. {_why3_real_exact(l['q8k_tol'])} /\\ "
-                f"0.0 <=. {_why3_real_exact(l['mse_after'])} /\\ {_why3_real_exact(l['mse_after'])} <=. {_why3_real_exact(l['mse_before'])}\n"
-            )
-    lines.append(
-        f"  goal global_mse_nonregression :\n"
-        f"    0.0 <=. {_why3_real_exact(tot_a)} /\\ {_why3_real_exact(tot_a)} <=. {_why3_real_exact(tot_b)}\n"
-    )
-    lines.append("end\n")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def verify_certs_rust_reflection(layer_certs: list[dict], tsv_path: Path, threads: int = 16) -> tuple[bool, int, int, dict]:
-    """Verify V3 certificates via Why3-proven Rust checker (exact f64 hex bits, separate LAYER/TENSOR)."""
-    layers, tensors = _extract_v3_records(layer_certs)
+    """Verify  certificates via Why3-proven Rust checker (exact f64 hex bits, separate LAYER/TENSOR)."""
+    layers, tensors = _extract_records(layer_certs)
     lines = [
-        "# VerifOpt V3 Witness TSV (exact IEEE-754 f64 hex bits, 1x per-layer MSE reduction)",
+        "# VerifOpt Witness TSV (exact IEEE-754 f64 hex bits, 1x per-layer MSE reduction)",
         "# LAYER\tlid\tn_tensors\tfwd_err\tfwd_tol\tortho_err\tortho_tol\tq8k_ratio\tq8k_tol\tmse_b\tmse_a",
         "# TENSOR\tlid\ttag\texp_max\tmin_e\tmax_e\tmin_k\tmax_k\thas_sub\thas_nf",
     ]
@@ -326,9 +268,9 @@ def verify_certs_rust_reflection(layer_certs: list[dict], tsv_path: Path, thread
 
 def verify_certs_native_z3(layer_certs: list[dict], smt_path: Path, workers: int = 16) -> tuple[bool, int, int, str]:
     """
-    Verify V3 certificates via Native Z3 SMT-LIB2 using exact dyadic rationals `as_integer_ratio()` (fixes B4, B5, B19, B20).
+    Verify  certificates via Native Z3 SMT-LIB2 using exact dyadic rationals `as_integer_ratio()` (fixes B4, B5, B19, B20).
     """
-    layers, tensors = _extract_v3_records(layer_certs)
+    layers, tensors = _extract_records(layer_certs)
     z3_bin = _resolve_z3_native()
     if not layers or not tensors:
         return False, 0, 1, "Empty layers or tensors (0-layer no-op rejected)"
@@ -460,7 +402,7 @@ def verify_certificates(
     backend: str = "fast",
     cert_dir: Path | None = None,
 ) -> dict:
-    """Unified V3 Tier-1 verification dispatcher (Rust Reflection + Native Z3 exact rationals)."""
+    """Unified  Tier-1 verification dispatcher (Rust Reflection + Native Z3 exact rationals)."""
     why3_dir = cert_dir or (_REPO_ROOT / "why3")
     why3_dir.mkdir(parents=True, exist_ok=True)
     out: dict[str, Any] = {"backend": backend}

@@ -1,28 +1,28 @@
 """
-VerifOpt V8 — Coupled Alternating Scale-LDLQ with Multi-Clip Beam + Exact Runtime
-Q8_K/Q8_1 Activation-Noise-Aware Joint Quantization Pipeline (`verif_pipeline_v8.py`).
+VerifOpt — Coupled Alternating Scale-LDLQ with Multi-Clip Beam + Exact Runtime
+Q8_K/Q8_1 Activation-Noise-Aware Joint Quantization Pipeline (`verif_pipeline_core.py`).
 
-Builds cleanly on V3–V7 modules (zero Unsloth-specific recipe code, zero hardcoded model-name hacks,
+Builds cleanly on – modules (zero vendor-specific recipe code, zero hardcoded model-name hacks,
 100% unmodified `llama.cpp` b13043 tensor layout, Zero-TCB Rust `--mode disk-quant` verified!):
 
   1. Mandatory First-Principles Domain-Fairness (`fair_calib.py`):
        - Default `--calib-mode fair_intrinsic` (ZERO external corpus bias!), `fair_eta=0.05`,
          `fair_kappa_max=2000.0`, `fair_fisher_floor=0.15`.
   2. Fair Output-Fisher + Mild Worst-Case Spectral Guard 2D Pure Heap-MCKP (`mckp_planner.py`):
-       - Blackwell latency-aware `v7_balanced` / `v7_fast` presets + Cayley SO(d) / RoPE SO(2) / Po2 gauge.
-  3. V8 Coupled Alternating Scale-LDLQ + Multi-Clip Beam + Zero-Layout-Change ActOrder (`coupled_ldlq_q8k.py`):
+       - Blackwell latency-aware `balanced` / `fast` presets + Cayley SO(d) / RoPE SO(2) / Po2 gauge.
+  3.  Coupled Alternating Scale-LDLQ + Multi-Clip Beam + Zero-Layout-Change ActOrder (`coupled_ldlq_q8k.py`):
        - Super-block & intra-superblock ActOrder (0 layout change!) + precomputed 4-col diffusion ops.
        - Per-subblock multi-clip init + Multi-Clip Beam (`clip_grid`) evaluated through Schur-LDLQ under
          exact Schur metric `H_eff = U_SS^{-1} U_SS^{-T}` (+ 4D Lattice Multi-Scale Beam for IQ3_S).
        - Outer scale-refit directly on post-LDLQ `W_comp` with exact pivot precision `1/diag(U_pi)^2`
-         + per-row strict monotonic selection (`loss_V8 <= loss_init <= loss_RTN` on 100% of rows!).
+         + per-row strict monotonic selection (`loss <= loss_init <= loss_RTN` on 100% of rows!).
        - Extended to chunked tied `token_embd` (reusing precomputed super-block schedule across chunks!).
   4. Exact Runtime `Q8_K`/`Q8_1` Activation-Noise-Aware QEP + STE E2E Logit-KLD Polish:
        - Optional runtime `Q8_K`/`Q8_1` activation simulation in QEP (`act_quant_qep`) and STE E2E polish
          (`act_quant_e2e`) with FP16-ULP-aware decoupled Armijo backtracking, strictly gated on held-out
          Multi-Domain Fair Validation KLD!
-  5. Composable Quantized-Input Mode (e.g. Unsloth-Q4_K_M -> self-referenced V8 Opt, ZERO BF16!).
-  6. Spectral-Lipschitz + Fairness + V8 Coupled/Q8K Certificate + 256B Layout + Zero-TCB Rust Audit!
+  5. Composable Quantized-Input Mode (e.g. third-party Q4_K_M -> self-referenced  Opt, ZERO BF16!).
+  6. Spectral-Lipschitz + Fairness +  Coupled/Q8K Certificate + 256B Layout + Zero-TCB Rust Audit!
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ import argparse
 import gc
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -43,13 +44,20 @@ from algebraic_fusion import (
     transform_linear_bias,
     verify_gguf_execution_layout,
 )
-from arch_graph import build_arch_graph
-from cayley_spin import build_global_cayley, optimize_isospectral_block_cayley
+from arch_graph import AttnVOUnit, ShortConvUnit, SwiGLUUnit, build_arch_graph
+from cayley_spin import build_global_cayley, optimize_attn_vo_cayley, optimize_isospectral_block_cayley, optimize_rope_so2_qk
+from verif_opt import (
+    compute_q8k_safe_k_lo,
+    float_exp_stats_branchless,
+    row_profile_superblock_cluster,
+    safe_dual_po2_interval,
+    search_po2,
+)
 from chain_fixed_point import CandidateState, FixedPointController, run_chain_quant_pass
 from coupled_ldlq_q8k import build_act_qmodes
 from e2e_kld_polish import optimize_joint_norms_and_scales_e2e, polish_boundary_code_flips_e2e
 from fair_calib import build_fair_calibration_sets, fair_floor_fisher
-from ggml_codec import GGML_SPECS, V4_PACKABLE_QTYPES
+from ggml_codec import GGML_SPECS, PACKABLE_QTYPES
 from hessian_ldlq import (
     _get_layer_rope_and_swa,
     _opt_post_norm_key,
@@ -60,7 +68,7 @@ from hessian_ldlq import (
     run_swiglu_op,
 )
 from hw_calibrator import load_or_calibrate
-from hw_calibrator_v10 import load_or_calibrate_v10
+from hw_calibrator_shapes import load_or_calibrate_shapes
 from mckp_planner import (
     InfeasibleBudgetError,
     SPEED_PRESETS,
@@ -83,18 +91,15 @@ from spectral_bounds import (
     spectral_norm_power_iter,
     write_spectral_certificate,
 )
-from verif_pipeline_v5 import _extract_layer_id, _search_layer_gauge_v5
-from verif_pipeline_v6 import _transport_gamma_rope_so2
-from verif_pipeline_v7 import _shrink_imp_vec, _write_state_to_gguf_v7
-from weight_store import GGUFWeightStore, open_weight_store
+from weight_store import GGUFWeightStore, TensorSpec, _safe_write_chunks, open_weight_store
 from why3_cert import verify_disk_quant_rust
 
 
-DEFAULT_V8_QTYPES = list(V4_PACKABLE_QTYPES)
+DEFAULT_QTYPES = list(PACKABLE_QTYPES)
 
 
 @torch.no_grad()
-def run_pipeline_v8(
+def run_pipeline_core(
     src_path: str | Path,
     out_path: str | Path,
     target_bpw: float = 4.90,
@@ -110,7 +115,7 @@ def run_pipeline_v8(
     fair_fisher_floor: float = 0.15,
     microbatch: int = 8,
     fisher_microbatch: int = 2,
-    speed_mode: str = "v7_balanced",
+    speed_mode: str = "latency_balanced",
     speed_beta: float | None = None,
     target_lat_us: float | None = None,
     lat_speedup_frac: float | None = None,
@@ -151,7 +156,7 @@ def run_pipeline_v8(
     block_cayley_size: int = 32,
     q8k_tau: float = 1.0,
     hw_profile_path: str | Path = "results/hw_profile_rtx5070ti.json",
-    use_v10_dual_mckp: bool = False,
+    use_dual_mckp: bool = False,
     target_tg_us: float | None = None,
     speed_gain_pct: float | None = None,
     pp_weight: float = 0.25,
@@ -167,7 +172,7 @@ def run_pipeline_v8(
     json_out: str | Path | None = None,
 ) -> dict[str, Any]:
     """
-    VerifOpt V8 Coupled Alternating Scale-LDLQ & Runtime Q8_K/Q8_1-Aware Pipeline!
+    VerifOpt Coupled Alternating Scale-LDLQ & Runtime Q8_K/Q8_1-Aware Pipeline!
     Works transparently on BOTH BF16/F16 AND already-quantized GGUF inputs!
     """
     t0 = time.perf_counter()
@@ -207,16 +212,16 @@ def run_pipeline_v8(
     out_p.parent.mkdir(parents=True, exist_ok=True)
     spec_p = Path(spec_out) if spec_out else out_p.with_suffix(".spec.txt")
     cert_p = out_p.with_suffix(".spectral_cert.json")
-    cands = [q for q in (candidate_qtypes or DEFAULT_V8_QTYPES) if q in V4_PACKABLE_QTYPES]
+    cands = [q for q in (candidate_qtypes or DEFAULT_QTYPES) if q in PACKABLE_QTYPES]
     beta = SPEED_PRESETS.get(speed_mode, 1.15) if speed_beta is None else speed_beta
     if emb_min_bpw is None:
         emb_min_bpw = 4.5 if target_bpw < 4.6 else 5.5
 
-    hw = load_or_calibrate_v10(hw_profile_path) if use_v10_dual_mckp else load_or_calibrate(hw_profile_path)
+    hw = load_or_calibrate_shapes(hw_profile_path) if use_dual_mckp else load_or_calibrate(hw_profile_path)
     hw_qtypes = hw["qtypes"]
 
-    # Legacy flat hardware-latency dominance filter (V10 uses shape-exact per-tensor Pareto pruning instead!)
-    if (not use_v10_dual_mckp) and candidate_qtypes is None and target_bpw >= 4.28 and beta > 0.0:
+    # Legacy flat hardware-latency dominance filter ( uses shape-exact per-tensor Pareto pruning instead!)
+    if (not use_dual_mckp) and candidate_qtypes is None and target_bpw >= 4.28 and beta > 0.0:
         def _us_per_m(qn: str) -> float:
             sp_q = GGML_SPECS[qn]
             mb_m = (1_000_000.0 / sp_q.block_size) * sp_q.type_size / 1e6
@@ -227,8 +232,8 @@ def run_pipeline_v8(
             cands = [q for q in cands if not (GGML_SPECS[q].bpw < 4.0 and _us_per_m(q) > max_fast_4bit_us)]
 
     with open_weight_store(src_p) as store:
-        assert isinstance(store, GGUFWeightStore), "V8 direct GPU packer targets GGUF output!"
-        # V11 Lossless GPU Weight Cache: single disk read for <= 9.0 GiB models (auto-disabled for 32B-70B!)
+        assert isinstance(store, GGUFWeightStore), " direct GPU packer targets GGUF output!"
+        #  Lossless GPU Weight Cache: single disk read for <= 9.0 GiB models (auto-disabled for 32B-70B!)
         if device == "cuda":
             store.enable_gpu_cache(max_cache_gib=9.0)
         specs = store.specs()
@@ -266,7 +271,7 @@ def run_pipeline_v8(
         eff_grot = global_rot_mode if (do_gauge and graph.global_ortho_safe) else "off"
 
         print(
-            f"[VerifPipeline V8] src={src_p.name} ({'QUANT-IN' if is_quant_input else 'FLOAT-IN'}) | "
+            f"[VerifPipeline ] src={src_p.name} ({'QUANT-IN' if is_quant_input else 'FLOAT-IN'}) | "
             f"arch={topo.arch} ({topo.n_layers}L, tied={topo.tied_embeddings}) | "
             f"calib={calib_mode} ({calib_bundle['elapsed_s']:.1f}s, uniq={calib_bundle['train_coverage']['unique_tokens']}, "
             f"H={calib_bundle['train_coverage']['norm_entropy']:.3f}) | "
@@ -286,7 +291,7 @@ def run_pipeline_v8(
 
         # =====================================================================
         # STEP 0B: Reference Hidden States + Output-Fisher + Min-Fisher Floor!
-        # V11 Single-Pass Fisher+Hidden: `collect_output_fisher` returns `final_hidden_cpu`
+        #  Single-Pass Fisher+Hidden: `collect_output_fisher` returns `final_hidden_cpu`
         # directly, eliminating the redundant 24-seq forward pass!
         # =====================================================================
         t_f1 = time.perf_counter()
@@ -311,7 +316,7 @@ def run_pipeline_v8(
         min_f_rat = min((d["min_ratio_after"] for d in fisher_floor_diags), default=1.0)
         mean_f_floored = sum(d["frac_floored"] for d in fisher_floor_diags) / max(len(fisher_floor_diags), 1)
         print(
-            f"[V8 Fair Output-Fisher] {fisher1_s:.2f}s | {len(gamma_r1_fair)} tensors | "
+            f"[ Fair Output-Fisher] {fisher1_s:.2f}s | {len(gamma_r1_fair)} tensors | "
             f"min_ratio_after={min_f_rat:.3f} (>= {fair_fisher_floor}) | avg_floored={mean_f_floored*100:.1f}%",
             flush=True,
         )
@@ -390,7 +395,7 @@ def run_pipeline_v8(
                 embd_uniq_ids=embd_uniq_ids if is_io_emb else None,
                 embd_uniq_grad_sq=embd_uniq_gsq_gauge if is_io_emb else None,
                 ldlq_gain_scale=r1_prior,
-                hw_profile_v10=hw if use_v10_dual_mckp else None,
+                hw_profile_shapes=hw if use_dual_mckp else None,
                 pp_weight=pp_weight,
             )
             it["r1_ldlq_prior"] = r1_prior
@@ -672,7 +677,7 @@ def run_pipeline_v8(
             layer_spectral_scales.append(0.5 * (op_spec_scale + ffn_spec_scale))
 
             if do_gauge:
-                gm, ready, diag = _search_layer_gauge_v5(
+                gm, ready, diag = _search_layer_gauge(
                     store, specs, lid, sc_u, at_u, sw_u, l_stats,
                     H_o_blocks=H_o_blocks, Q_global=Q_global,
                     rope_neox=fwd_cfg["rope_neox"], q8k_tau=q8k_tau,
@@ -832,8 +837,8 @@ def run_pipeline_v8(
 
         t_mckp = time.perf_counter()
         scored_r1 = score_raw_items(raw_items, spectral_blend=spectral_blend, use_fisher=True)
-        disabled = [q for q in DEFAULT_V8_QTYPES if q not in cands]
-        if use_v10_dual_mckp:
+        disabled = [q for q in DEFAULT_QTYPES if q not in cands]
+        if use_dual_mckp:
             alloc_r1, mckp_r1 = solve_mckp_2d_dual_bisection(
                 scored_r1,
                 target_bpw=target_bpw,
@@ -856,14 +861,14 @@ def run_pipeline_v8(
         mckp_r1["spectral_blend"] = spectral_blend
         n_copy_r1 = sum(1 for k, q in alloc_r1.items() if specs[k].quant_scheme == q)
         print(
-            f"[V8 Pass1 + Fair-MCKP] {pass1_s:.1f}s | target={target_bpw:.2f} -> {mckp_r1['achieved_bpw']:.3f} bpw "
+            f"[ Pass1 + Fair-MCKP] {pass1_s:.1f}s | target={target_bpw:.2f} -> {mckp_r1['achieved_bpw']:.3f} bpw "
             f"({mckp_r1['est_weight_mib']:.1f} MiB, lat={mckp_r1['est_composite_lat_us']:.0f} us) | "
             f"COPY={n_copy_r1}/{len(alloc_r1)} | dist={mckp_r1['distribution']}",
             flush=True,
         )
 
         # =====================================================================
-        # STAGE 1 (ROUND 1): Fair-Regularized Q8K/Q8_1-Aware QEP + V8 Coupled Alternating Scale-LDLQ
+        # STAGE 1 (ROUND 1): Fair-Regularized Q8K/Q8_1-Aware QEP +  Coupled Alternating Scale-LDLQ
         # =====================================================================
         # On > 3.6 GiB models (e.g. 2.6B BF16 = 4.8 GiB), release GPU weight cache BEFORE Pass 2
         # so 10752x10752 Cholesky/LDLQ stays < 9 GiB VRAM (ZERO Windows WDDM PCIe spill!).
@@ -911,13 +916,13 @@ def run_pipeline_v8(
         state_r1.val_metrics["_act_quant_policy"] = act_quant_e2e
         r1_s = time.perf_counter() - t_r1
         fp.try_commit(
-            1, "round1_v8_coupled_alt_ldlq", state_r1,
+            1, "round1_coupled_alt_ldlq", state_r1,
             extra={"elapsed_s": round(r1_s, 2), "dist": mckp_r1["distribution"], "act_quant_qep": act_quant_qep},
         )
         obs_max_kappa = max((float(d["kappa_fair"]) for d in fair_hessian_logs), default=1.0)
         obs_med_kappa = sorted(float(d["kappa_fair"]) for d in fair_hessian_logs)[len(fair_hessian_logs) // 2] if fair_hessian_logs else 1.0
         print(
-            f"[V8 Round 1 Coupled-Alt-LDLQ] {r1_s:.1f}s | Fair Val KLD({act_quant_e2e})={state_r1.val_metrics['mean_kld']:.5f} "
+            f"[ Round 1 Coupled-Alt-LDLQ] {r1_s:.1f}s | Fair Val KLD({act_quant_e2e})={state_r1.val_metrics['mean_kld']:.5f} "
             f"(99%={state_r1.val_metrics['p99_kld']:.4f}, Top1={state_r1.val_metrics['top1_pct']:.2f}%) | "
             f"max_kappa={obs_max_kappa:.1f} | LDLQ={state_r1.n_ldlq} COPY={state_r1.n_copy_written}",
             flush=True,
@@ -933,7 +938,7 @@ def run_pipeline_v8(
             torch.cuda.empty_cache()
 
         # =====================================================================
-        # STAGE 2: V8 Runtime-Act-Aware STE E2E Joint `F32 norm_w` + `FP16 (d, dmin)` Polish!
+        # STAGE 2:  Runtime-Act-Aware STE E2E Joint `F32 norm_w` + `FP16 (d, dmin)` Polish!
         # =====================================================================
         # Use up to 12 strided script-balanced sequences (6,144 tokens, 2 per script bucket) for E2E polish!
         if fisher_chunks.shape[0] > 12:
@@ -961,7 +966,7 @@ def run_pipeline_v8(
                 cancel_event=cancel_event,
             )
             acc_e2e, _ = fp.try_commit(
-                2, "stage2_v8_e2e_norms_and_fp16_scales", cand_e2e,
+                2, "stage2_e2e_norms_and_fp16_scales", cand_e2e,
                 extra={
                     "elapsed_s": e2e_scale_info["elapsed_s"],
                     "steps": e2e_scale_info["steps_run"],
@@ -972,7 +977,7 @@ def run_pipeline_v8(
             e2e_scale_info["enabled"] = True
             e2e_scale_info["accepted"] = acc_e2e
             print(
-                f"[V8 Stage 2 E2E Norm+FP16(d,dmin) act={act_quant_e2e}] {e2e_scale_info['elapsed_s']:.1f}s "
+                f"[ Stage 2 E2E Norm+FP16(d,dmin) act={act_quant_e2e}] {e2e_scale_info['elapsed_s']:.1f}s "
                 f"({e2e_scale_info['steps_run']} steps, scales_changed={e2e_scale_info['fp16_scales_changed']}/{e2e_scale_info['total_fp16_scales']}) | "
                 f"Fair Val KLD={cand_e2e.val_metrics['mean_kld']:.5f} (99%={cand_e2e.val_metrics['p99_kld']:.4f}, "
                 f"Top1={cand_e2e.val_metrics['top1_pct']:.2f}%) | {'ACCEPTED' if acc_e2e else 'REVERTED'}",
@@ -1008,7 +1013,7 @@ def run_pipeline_v8(
                 device=device,
             )
             acc_fl, _ = fp.try_commit(
-                3, "stage3_v8_e2e_boundary_code_flips", cand_flip,
+                3, "stage3_e2e_boundary_code_flips", cand_flip,
                 extra={
                     "elapsed_s": code_flip_info["elapsed_s"],
                     "flips_committed": code_flip_info["total_flips_committed"],
@@ -1017,7 +1022,7 @@ def run_pipeline_v8(
             code_flip_info["enabled"] = True
             code_flip_info["accepted"] = acc_fl
             print(
-                f"[V8 Stage 3 E2E Code-Flip q+/-1] {code_flip_info['elapsed_s']:.1f}s "
+                f"[ Stage 3 E2E Code-Flip q+/-1] {code_flip_info['elapsed_s']:.1f}s "
                 f"(flips={code_flip_info['total_flips_committed']}) | "
                 f"Fair Val KLD={cand_flip.val_metrics['mean_kld']:.5f} | {'ACCEPTED' if acc_fl else 'REVERTED'}",
                 flush=True,
@@ -1031,7 +1036,7 @@ def run_pipeline_v8(
                 "enabled": True, "skipped_by_smart_gate": True, "accepted": False,
                 "elapsed_s": 0.0, "total_flips_committed": 0, "rounds_run": 0,
             }
-            print("[V11 Smart Code-Flip Gate] Skipped (Coupled-LDLQ+CD4 discrete local optimum >= 4.30 bpw -> 0.0s)", flush=True)
+            print("[ Smart Code-Flip Gate] Skipped (Coupled-LDLQ+CD4 discrete local optimum >= 4.30 bpw -> 0.0s)", flush=True)
 
         # =====================================================================
         # FINAL: Single-Pass 256B Execution-Order GGUF Write + Certificates + Rust Audit
@@ -1046,7 +1051,7 @@ def run_pipeline_v8(
         t_wr = time.perf_counter()
         _emit("write", "Write GGUF", 91.0, f"Streaming {alignment}B execution-order GGUF to {out_p.name}")
         write_tensor_type_file(final_state.alloc, spec_p)
-        _write_state_to_gguf_v7(store, out_p, final_state, alignment=alignment)
+        _write_state_to_gguf(store, out_p, final_state, alignment=alignment)
         write_s = time.perf_counter() - t_wr
 
     analytic_chain = compute_recursive_lipschitz_bound(
@@ -1077,7 +1082,7 @@ def run_pipeline_v8(
         "e2e_polish_trajectory": fp.history,
         "monotone_val_kld_verified": bool(fp.best_val_kld <= fp.history[0]["val_mean_kld"]),
     }
-    v8_cert = {
+    cert = {
         "use_coupled_ldlq": use_coupled_ldlq,
         "coupled_outer_iters": coupled_outer_iters,
         "coupled_outer_iters_lowbit": coupled_outer_iters_lowbit,
@@ -1092,7 +1097,7 @@ def run_pipeline_v8(
         )),
     }
     spectral_cert = {
-        "version": "VerifOpt V8 Coupled Scale-LDLQ, Runtime Q8K/Q8_1 & Fairness Certificate",
+        "version": "VerifOpt Coupled Scale-LDLQ, Runtime Q8K/Q8_1 & Fairness Certificate",
         "model": str(out_p),
         "arch": topo.arch,
         "n_layers": topo.n_layers,
@@ -1105,7 +1110,7 @@ def run_pipeline_v8(
         "empirical_contraction_chain": emp_chain,
         "mean_rho_emp": round(sum(r["rho_emp"] for r in final_state.layer_lipschitz_records) / max(len(final_state.layer_lipschitz_records), 1), 4),
         "fairness_certificate": fairness_cert,
-        "v8_certificate": v8_cert,
+        "certificate": cert,
         "fixed_point_trajectory": fp.history,
         "layers": final_state.layer_lipschitz_records,
         "tensors": final_state.tensor_spec_certs,
@@ -1165,8 +1170,8 @@ def run_pipeline_v8(
 
     from cuda_fused_ops import cuda_fused_info
     summary = {
-        "version": "VerifOpt V8",
-        "v11_perf": {
+        "version": "VerifOpt",
+        "perf": {
             "cuda_fused": cuda_fused_info(),
             "gpu_weight_cache": gpu_cache_stats_snap,
             "tf32_enabled": False,
@@ -1189,7 +1194,7 @@ def run_pipeline_v8(
         "alpha_qep": alpha_qep,
         "refine_iters": refine_iters,
         "cd_sweeps": cd_sweeps,
-        "v8_certificate": v8_cert,
+        "certificate": cert,
         "fairness_certificate": fairness_cert,
         "e2e_scale_polish": e2e_scale_info,
         "e2e_code_flip_polish": code_flip_info,
@@ -1223,7 +1228,7 @@ def run_pipeline_v8(
         "disk_quant_audit": dq_res,
     }
     print(
-        f"[VerifPipeline V8] DONE -> {out_p} ({out_mib:.1f} MiB, {mckp_r1['achieved_bpw']:.3f} bpw) "
+        f"[VerifPipeline ] DONE -> {out_p} ({out_mib:.1f} MiB, {mckp_r1['achieved_bpw']:.3f} bpw) "
         f"in {total_s:.1f}s | Fair Val KLD: {fp.history[0]['val_mean_kld']:.5f} -> {fp.best_val_kld:.5f} "
         f"(Top1={final_state.val_metrics['top1_pct']:.2f}%) | avg_H_gain={avg_ldlq_gain:.2f}% | "
         f"Layout256={layout_audit['layout_ok']} | Rust OK ({dq_res['checked']}/{dq_res['total_quant']})",
@@ -1239,108 +1244,386 @@ def run_pipeline_v8(
     return summary
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(description="VerifOpt V8 Coupled Scale-LDLQ & Runtime Q8K/Q8_1 Pipeline")
-    p.add_argument("--src", required=True)
-    p.add_argument("--out", required=True)
-    p.add_argument("--target-bpw", type=float, default=4.90)
-    p.add_argument("--calib-mode", choices=["fair_intrinsic", "fair_balanced", "data_free", "file"], default="fair_intrinsic")
-    p.add_argument("--calib", default="results/calib_train.txt")
-    p.add_argument("--n-calib-seqs", type=int, default=64)
-    p.add_argument("--n-fisher-seqs", type=int, default=24)
-    p.add_argument("--n-val-seqs", type=int, default=16)
-    p.add_argument("--seq-len", type=int, default=512)
-    p.add_argument("--uniform-frac", type=float, default=0.125)
-    p.add_argument("--fair-eta", type=float, default=0.05)
-    p.add_argument("--fair-kappa-max", type=float, default=2000.0)
-    p.add_argument("--fair-fisher-floor", type=float, default=0.15)
-    p.add_argument("--microbatch", type=int, default=8)
-    p.add_argument("--fisher-microbatch", type=int, default=2)
-    p.add_argument("--speed-mode", choices=list(SPEED_PRESETS.keys()), default="v7_balanced")
-    p.add_argument("--speed-beta", type=float, default=None)
-    p.add_argument("--target-lat-us", type=float, default=None)
-    p.add_argument("--lat-speedup-frac", type=float, default=None)
-    p.add_argument("--max-spectral-bound", type=float, default=None)
-    p.add_argument("--spectral-blend", type=float, default=0.05)
-    p.add_argument("--qtypes", default=None)
-    p.add_argument("--emb-min-bpw", type=float, default=None)
-    p.add_argument("--alpha-qep", type=float, default=0.35)
-    p.add_argument("--damp-beta", type=float, default=0.01)
-    p.add_argument("--refine-iters", type=int, default=2)
-    p.add_argument("--cd-sweeps", type=int, default=2)
-    p.add_argument("--no-coupled-ldlq", action="store_true")
-    p.add_argument("--coupled-outer-iters", type=int, default=2)
-    p.add_argument("--coupled-outer-iters-lowbit", type=int, default=3)
-    p.add_argument("--clip-grid", default="0.90,0.95,1.00")
-    p.add_argument("--no-act-order", action="store_true")
-    p.add_argument("--act-quant-qep", choices=["none", "mixed", "q8_1", "q8_K"], default="mixed")
-    p.add_argument("--act-quant-e2e", choices=["none", "mixed", "q8_1", "q8_K"], default="mixed")
-    p.add_argument("--no-e2e-polish", action="store_true")
-    p.add_argument("--e2e-polish-steps", type=int, default=10)
-    p.add_argument("--e2e-lr-norm", type=float, default=0.00040)
-    p.add_argument("--e2e-lr-scale", type=float, default=0.00080)
-    p.add_argument("--e2e-l2-norm", type=float, default=0.04)
-    p.add_argument("--e2e-l2-scale", type=float, default=0.03)
-    p.add_argument("--e2e-max-rel-norm", type=float, default=0.08)
-    p.add_argument("--e2e-max-rel-scale", type=float, default=0.06)
-    p.add_argument("--no-decoupled-armijo", action="store_true")
-    p.add_argument("--no-code-flip-polish", action="store_true")
-    p.add_argument("--code-flip-rounds", type=int, default=1)
-    p.add_argument("--code-flip-damp", type=float, default=2.0)
-    p.add_argument("--no-gauge", action="store_true")
-    p.add_argument("--no-perm", action="store_true")
-    p.add_argument("--no-vo-cayley", action="store_true")
-    p.add_argument("--cayley-steps", type=int, default=30)
-    p.add_argument("--no-rope-so2", action="store_true")
-    p.add_argument("--global-rot", choices=["off", "block_cayley", "full_cayley"], default="off")
-    p.add_argument("--block-cayley-keep-id", type=int, default=256)
-    p.add_argument("--block-cayley-size", type=int, default=32)
-    p.add_argument("--q8k-tau", type=float, default=1.0)
-    p.add_argument("--hw-profile", default="results/hw_profile_rtx5070ti.json")
-    p.add_argument("--spec-out", default=None)
-    p.add_argument("--json-out", default=None)
-    args = p.parse_args()
+def _norm_bounds(w_nat: torch.Tensor, sp: TensorSpec, offset: float) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+    if offset != 0.0 or not sp.is_float_unquantized:
+        return None, None, 254
+    st = float_exp_stats_branchless(w_nat, sp.dtype, axis=0)
+    return st["axis_min"], st["axis_max"], st["exp_max"]
 
-    cands = [q.strip() for q in args.qtypes.split(",") if q.strip()] if args.qtypes else None
-    clip_grid = tuple(float(x.strip()) for x in args.clip_grid.split(",") if x.strip())
-    try:
-        run_pipeline_v8(
-            args.src, args.out, target_bpw=args.target_bpw,
-            calib_mode=args.calib_mode, calib_path=args.calib,
-            n_calib_seqs=args.n_calib_seqs, n_fisher_seqs=args.n_fisher_seqs, n_val_seqs=args.n_val_seqs,
-            seq_len=args.seq_len, uniform_frac=args.uniform_frac,
-            fair_eta=args.fair_eta, fair_kappa_max=args.fair_kappa_max, fair_fisher_floor=args.fair_fisher_floor,
-            microbatch=args.microbatch, fisher_microbatch=args.fisher_microbatch,
-            speed_mode=args.speed_mode, speed_beta=args.speed_beta, target_lat_us=args.target_lat_us,
-            lat_speedup_frac=args.lat_speedup_frac, max_spectral_bound=args.max_spectral_bound,
-            spectral_blend=args.spectral_blend, candidate_qtypes=cands, emb_min_bpw=args.emb_min_bpw,
-            alpha_qep=args.alpha_qep, damp_beta=args.damp_beta, refine_iters=args.refine_iters,
-            cd_sweeps=args.cd_sweeps,
-            use_coupled_ldlq=not args.no_coupled_ldlq,
-            coupled_outer_iters=args.coupled_outer_iters,
-            coupled_outer_iters_lowbit=args.coupled_outer_iters_lowbit,
-            coupled_clip_grid=clip_grid,
-            use_act_order=not args.no_act_order,
-            act_quant_qep=args.act_quant_qep,
-            act_quant_e2e=args.act_quant_e2e,
-            enable_e2e_polish=not args.no_e2e_polish, e2e_polish_steps=args.e2e_polish_steps,
-            e2e_lr_norm=args.e2e_lr_norm, e2e_lr_scale=args.e2e_lr_scale,
-            e2e_l2_norm=args.e2e_l2_norm, e2e_l2_scale=args.e2e_l2_scale,
-            e2e_max_rel_norm=args.e2e_max_rel_norm, e2e_max_rel_scale=args.e2e_max_rel_scale,
-            e2e_decoupled_armijo=not args.no_decoupled_armijo,
-            enable_code_flip_polish=not args.no_code_flip_polish,
-            code_flip_rounds=args.code_flip_rounds, code_flip_damp=args.code_flip_damp,
-            use_gauge=False if args.no_gauge else None, allow_perm=not args.no_perm,
-            use_vo_cayley=not args.no_vo_cayley, cayley_steps=args.cayley_steps,
-            use_rope_so2=not args.no_rope_so2, global_rot_mode=args.global_rot,
-            block_cayley_keep_id=args.block_cayley_keep_id, block_cayley_size=args.block_cayley_size,
-            q8k_tau=args.q8k_tau, hw_profile_path=args.hw_profile,
-            spec_out=args.spec_out, json_out=args.json_out,
+
+def _extract_layer_id(name: str) -> int:
+    m = re.search(r"(?:blk|layers|h)\.(\d+)\.", name)
+    return int(m.group(1)) if m else -1
+
+
+@torch.no_grad()
+def _search_layer_gauge(
+    store: GGUFWeightStore,
+    specs: dict[str, TensorSpec],
+    lid: int,
+    sc_u: ShortConvUnit | None,
+    at_u: AttnVOUnit | None,
+    sw_u: SwiGLUUnit | None,
+    stats: dict[str, tuple[torch.Tensor, torch.Tensor]],  # role -> (imp, peak)
+    H_o_blocks: torch.Tensor | None = None,
+    Q_global: torch.Tensor | None = None,
+    rope_neox: bool = True,
+    q8k_tau: float = 1.0,
+    allow_perm: bool = True,
+    use_vo_cayley: bool = True,
+    cayley_steps: int = 30,
+    use_rope_so2: bool = True,
+    device: str = "cuda",
+) -> tuple[dict[str, Any], dict[str, tuple[torch.Tensor, torch.Tensor]], dict[str, Any]]:
+    """
+     Layer Gauge Search:
+      - Optional Global Pre-Norm Q_global pre-absorption (W'_in = W_in diag(gamma) Q^T, W'_out = Q W_out)
+      -  Q8_K-safe Po2 equilibration + 2-level superblock clustering
+      -  Per-KV-Head Learned Cayley SO(d_head) on Attention (V, O) (strictly beats/matches Hadamard!)
+      -  RoPE-Commuting SO(2) + Pair Scaling on (W_Q, W_K) (fail-closed QK-norm guard)
+    """
+    manifest: dict[str, Any] = {}
+    mckp_ready: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    diag: dict[str, Any] = {}
+    has_grot = Q_global is not None
+
+    def lp(key: str) -> tuple[torch.Tensor, torch.Tensor, TensorSpec]:
+        sp = specs[key]
+        nat = store.read_tensor_native(key, device=device)
+        return nat, nat.float(), sp
+
+    # --- A. ShortConv ---
+    if sc_u is not None:
+        an_nat, an_o, an_sp = lp(sc_u.norm_key)
+        wi_nat, wi_o, wi_sp = lp(sc_u.in_proj_key)
+        wc_nat, wc_o, wc_sp = lp(sc_u.conv_key)
+        wo_nat, wo_o, wo_sp = lp(sc_u.out_proj_key)
+        imp_i, pk_i = stats["op_in"]
+        imp_o, pk_o = stats["op_out"]
+
+        if has_grot:
+            an_o, [wi_o] = absorb_prenorm_scale(an_o, [wi_o], norm_offset=sc_u.norm_offset)
+            wi_o = wi_o @ Q_global.T
+            wo_o = Q_global @ wo_o
+
+        bi = None if has_grot else (float_exp_stats_branchless(wi_nat, wi_sp.dtype, axis=1) if wi_sp.is_float_unquantized else None)
+        bo = None if has_grot else (float_exp_stats_branchless(wo_nat, wo_sp.dtype, axis=1) if wo_sp.is_float_unquantized else None)
+        bc_st = float_exp_stats_branchless(wc_nat, wc_sp.dtype, axis=0) if wc_sp.is_float_unquantized else None
+        d_lo, d_hi, d_em = (None, None, 254) if has_grot else _norm_bounds(an_nat, an_sp, sc_u.norm_offset)
+
+        k_q8k_an = compute_q8k_safe_k_lo(pk_i * pk_i, tau=q8k_tau)
+        kl_an, kh_an = safe_dual_po2_interval(
+            bi["axis_min"] if bi else torch.full((wi_o.shape[1],), 64, device=device, dtype=torch.int32),
+            bi["axis_max"] if bi else torch.full((wi_o.shape[1],), 190, device=device, dtype=torch.int32),
+            bi["exp_max"] if bi else 254, d_lo, d_hi, d_em, k_q8k_an, cap_lo=-3, cap_hi=3,
         )
-    except InfeasibleBudgetError as exc:
-        print(f"[VerifPipeline V8 ERROR] {exc}", file=sys.stderr)
-        raise SystemExit(2)
+        s_an, _, _, _ = search_po2([wi_o], imp_i, kl_an, kh_an, use_cd=False)
+        wi_s = wi_o * s_an[None, :]
+        imp_i_post = imp_i / (s_an * s_an)
+
+        k_q8k_o = compute_q8k_safe_k_lo(pk_o * pk_o, tau=q8k_tau)
+        kl_o, kh_o = safe_dual_po2_interval(
+            bo["axis_min"] if bo else torch.full((wo_o.shape[1],), 64, device=device, dtype=torch.int32),
+            bo["axis_max"] if bo else torch.full((wo_o.shape[1],), 190, device=device, dtype=torch.int32),
+            bo["exp_max"] if bo else 254,
+            bc_st["axis_min"] if bc_st else None, bc_st["axis_max"] if bc_st else None,
+            bc_st["exp_max"] if bc_st else 254, k_q8k_o, cap_lo=-3, cap_hi=6,
+        )
+        s_o, _, _, l_id = search_po2([wo_o], imp_o, kl_o, kh_o, use_cd=False)
+        perm_o = None
+        if allow_perm and wo_o.shape[1] % 256 == 0 and wo_o.shape[1] >= 4096:
+            p_cand = row_profile_superblock_cluster(wo_o, imp_o, seed=42 + lid)
+            s_p, _, _, l_p = search_po2([wo_o[:, p_cand]], imp_o[p_cand], kl_o[p_cand], kh_o[p_cand], use_cd=False)
+            if l_p < l_id * 0.999:
+                perm_o = p_cand
+                s_o = s_p
+        if perm_o is not None:
+            wo_n = wo_o[:, perm_o] * s_o[None, :]
+            imp_o_post = imp_o[perm_o] / (s_o * s_o)
+            D = wo_o.shape[1]
+            p3 = torch.cat([perm_o, perm_o + D, perm_o + 2 * D])
+            wi_n = wi_s[p3]
+        else:
+            wo_n = wo_o * s_o[None, :]
+            imp_o_post = imp_o / (s_o * s_o)
+            wi_n = wi_s
+
+        manifest["sc"] = {
+            "s_an": s_an.cpu(),
+            "s_o": s_o.cpu(),
+            "perm_o": perm_o.cpu() if perm_o is not None else None,
+        }
+        mckp_ready[sc_u.in_proj_key] = (wi_n, imp_i_post)
+        mckp_ready[sc_u.out_proj_key] = (wo_n, imp_o_post)
+
+    # --- B. Attention ---
+    if at_u is not None:
+        an_nat, an_o, an_sp = lp(at_u.norm_key)
+        wo_nat, wo_o, wo_sp = lp(at_u.o_key)
+        wg_nat, wg_o, wg_sp = lp(at_u.gate_key) if at_u.gate_key else (None, None, None)
+        qn = store.read_tensor_fp32(at_u.q_norm_key, device=device) if at_u.q_norm_key else None
+        kn = store.read_tensor_fp32(at_u.k_norm_key, device=device) if at_u.k_norm_key else None
+        if at_u.fused_qkv_key:
+            qkv_nat, qkv_o, qkv_sp = lp(at_u.fused_qkv_key)
+            qd, kvd = at_u.n_q_heads * at_u.head_dim, at_u.n_kv_heads * at_u.head_dim
+            wq_o, wk_o, wv_o = qkv_o[:qd], qkv_o[qd : qd + kvd], qkv_o[qd + kvd :]
+            sibs_nat, sibs_sp = [qkv_nat], [qkv_sp]
+        else:
+            wq_nat, wq_o, wq_sp = lp(at_u.q_key)
+            wk_nat, wk_o, wk_sp = lp(at_u.k_key)
+            wv_nat, wv_o, wv_sp = lp(at_u.v_key)
+            sibs_nat = [wq_nat, wk_nat, wv_nat] + ([wg_nat] if wg_nat is not None else [])
+            sibs_sp = [wq_sp, wk_sp, wv_sp] + ([wg_sp] if wg_sp is not None else [])
+        imp_q, pk_q = stats["op_in"]
+        imp_o, pk_o = stats["op_out"]
+
+        if has_grot:
+            in_list = [wq_o, wk_o, wv_o] + ([wg_o] if wg_o is not None else [])
+            an_o, fused_in = absorb_prenorm_scale(an_o, in_list, norm_offset=at_u.norm_offset)
+            wq_o, wk_o, wv_o = fused_in[0] @ Q_global.T, fused_in[1] @ Q_global.T, fused_in[2] @ Q_global.T
+            if wg_o is not None:
+                wg_o = fused_in[3] @ Q_global.T
+            wo_o = Q_global @ wo_o
+
+        sibs = [wq_o, wk_o, wv_o] + ([wg_o] if wg_o is not None else [])
+        s_bnds = [] if has_grot else [float_exp_stats_branchless(t, sp.dtype, axis=1) for t, sp in zip(sibs_nat, sibs_sp) if sp.is_float_unquantized]
+        d_lo, d_hi, d_em = (None, None, 254) if has_grot else _norm_bounds(an_nat, an_sp, at_u.norm_offset)
+        k_q8k_an = compute_q8k_safe_k_lo(pk_q * pk_q, tau=q8k_tau)
+        mul_lo = torch.stack([b["axis_min"] for b in s_bnds], dim=0).amin(dim=0) if s_bnds else torch.full((wq_o.shape[1],), 64, device=device, dtype=torch.int32)
+        mul_hi = torch.stack([b["axis_max"] for b in s_bnds], dim=0).amax(dim=0) if s_bnds else torch.full((wq_o.shape[1],), 190, device=device, dtype=torch.int32)
+        mul_em = min(b["exp_max"] for b in s_bnds) if s_bnds else 254
+        kl_an, kh_an = safe_dual_po2_interval(mul_lo, mul_hi, mul_em, d_lo, d_hi, d_em, k_q8k_an, cap_lo=-3, cap_hi=3)
+        s_an, _, _, _ = search_po2(sibs, imp_q, kl_an, kh_an, use_cd=False)
+        wq_n = wq_o * s_an[None, :]
+        wk_n = wk_o * s_an[None, :]
+        wv_s = wv_o * s_an[None, :]
+        wg_n = (wg_o * s_an[None, :]) if wg_o is not None else None
+        imp_q_post = imp_q / (s_an * s_an)
+
+        #  Mode 1: Per-KV-Head Learned Cayley Q_h(A_h) in SO(d_head) on Attention (V, O)!
+        nq, nkv, hd = at_u.n_q_heads, at_u.n_kv_heads, at_u.head_dim
+        Q_vo = None
+        wv_n, wo_n, imp_o_post = wv_s, wo_o, imp_o
+        if use_vo_cayley and hd > 1 and at_u.gate_mode != "per_element":
+            Q_vo, wv_n, wo_n, _, c_st = optimize_attn_vo_cayley(
+                wv_s, wo_o, imp_q_post, imp_o, nq, nkv, hd,
+                H_o_blocks=H_o_blocks, qtype_v="q4_K", qtype_o="q4_K",
+                steps=min(cayley_steps, 15), lr=0.07, ortho_tol=1e-5,
+            )
+            diag["vo_cayley"] = c_st
+            # Transport exact per-head diagonal importance via H'_O = Q^T H_O Q!
+            grp = nq // nkv
+            if H_o_blocks is not None:
+                H_o_g = H_o_blocks.reshape(nkv, grp, hd, hd)
+                H_o_rot = torch.einsum("hji,hgjk,hkl->hgil", Q_vo, H_o_g, Q_vo)
+                imp_o_post = H_o_rot.diagonal(dim1=-2, dim2=-1).clamp(min=1e-12).reshape(-1)
+            else:
+                imp_o_post = torch.einsum("hji,hgj->hgi", Q_vo * Q_vo, imp_o.reshape(nkv, grp, hd)).clamp(min=1e-12).reshape(-1)
+
+        #  Mode 2: RoPE-Commuting Continuous SO(2) + Pair Scaling on (W_Q, W_K)
+        rope_phi, rope_scale = None, None
+        if use_rope_so2 and hd >= 2 and (hd % 2 == 0):
+            wq_r, wk_r, _, _, r_st = optimize_rope_so2_qk(
+                wq_n, wk_n, imp_q_post, nq, nkv, hd,
+                neox=rope_neox, qn=qn, kn=kn, qtype="q4_K",
+            )
+            if r_st["rotated_pairs"] > 0 or r_st["scaled_pairs"] > 0:
+                wq_n, wk_n = wq_r, wk_r
+                rope_phi = r_st["phi"]
+                rope_scale = r_st["scale"]
+            diag["rope_so2"] = {k: v for k, v in r_st.items() if k not in ("phi", "scale")}
+
+        manifest["attn"] = {
+            "s_an": s_an.cpu(),
+            "Q_vo": Q_vo.cpu() if Q_vo is not None else None,
+            "rope_phi": rope_phi,
+            "rope_scale": rope_scale,
+        }
+        if at_u.fused_qkv_key:
+            mckp_ready[at_u.fused_qkv_key] = (torch.cat([wq_n, wk_n, wv_n], dim=0), imp_q_post)
+        else:
+            mckp_ready[at_u.q_key] = (wq_n, imp_q_post)
+            mckp_ready[at_u.k_key] = (wk_n, imp_q_post)
+            mckp_ready[at_u.v_key] = (wv_n, imp_q_post)
+        if at_u.gate_key and wg_n is not None:
+            mckp_ready[at_u.gate_key] = (wg_n, imp_q_post)
+        mckp_ready[at_u.o_key] = (wo_n, imp_o_post)
+
+    # --- C. SwiGLU FFN ---
+    if sw_u is not None and not sw_u.is_moe_3d:
+        fn_nat, fn_o, fn_sp = lp(sw_u.norm_key)
+        wd_nat, wd_o, wd_sp = lp(sw_u.down_key)
+        if sw_u.fused_gate_up_key:
+            gu_nat, gu_o, gu_sp = lp(sw_u.fused_gate_up_key)
+            hs = gu_o.shape[0] // 2
+            wg_o, wu_o = gu_o[:hs], gu_o[hs:]
+            g_bnds = [] if has_grot else ([float_exp_stats_branchless(gu_nat, gu_sp.dtype, axis=1)] if gu_sp.is_float_unquantized else [])
+            wu_r_st = None if has_grot else (float_exp_stats_branchless(gu_nat[hs:], gu_sp.dtype, axis=0) if gu_sp.is_float_unquantized else None)
+        else:
+            wg_nat, wg_o, wg_sp = lp(sw_u.gate_key)
+            wu_nat, wu_o, wu_sp = lp(sw_u.up_key)
+            g_bnds = [] if has_grot else [float_exp_stats_branchless(t, sp.dtype, axis=1) for t, sp in ((wg_nat, wg_sp), (wu_nat, wu_sp)) if sp.is_float_unquantized]
+            wu_r_st = None if has_grot else (float_exp_stats_branchless(wu_nat, wu_sp.dtype, axis=0) if wu_sp.is_float_unquantized else None)
+        imp_f, pk_f = stats["ffn_in"]
+        imp_d, pk_d = stats["ffn_down"]
+
+        if has_grot:
+            fn_o, [wg_o, wu_o] = absorb_prenorm_scale(fn_o, [wg_o, wu_o], norm_offset=sw_u.norm_offset)
+            wg_o = wg_o @ Q_global.T
+            wu_o = wu_o @ Q_global.T
+            wd_o = Q_global @ wd_o
+
+        d_lo, d_hi, d_em = (None, None, 254) if has_grot else _norm_bounds(fn_nat, fn_sp, sw_u.norm_offset)
+        k_q8k_fn = compute_q8k_safe_k_lo(pk_f * pk_f, tau=q8k_tau)
+        mul_lo = torch.stack([b["axis_min"] for b in g_bnds], dim=0).amin(dim=0) if g_bnds else torch.full((wg_o.shape[1],), 64, device=device, dtype=torch.int32)
+        mul_hi = torch.stack([b["axis_max"] for b in g_bnds], dim=0).amax(dim=0) if g_bnds else torch.full((wg_o.shape[1],), 190, device=device, dtype=torch.int32)
+        mul_em = min(b["exp_max"] for b in g_bnds) if g_bnds else 254
+        kl_fn, kh_fn = safe_dual_po2_interval(mul_lo, mul_hi, mul_em, d_lo, d_hi, d_em, k_q8k_fn, cap_lo=-3, cap_hi=3)
+        s_fn, _, _, _ = search_po2([wg_o, wu_o], imp_f, kl_fn, kh_fn, use_cd=False)
+        wg_s = wg_o * s_fn[None, :]
+        wu_s = wu_o * s_fn[None, :]
+        imp_f_post = imp_f / (s_fn * s_fn)
+
+        bd = None if has_grot else (float_exp_stats_branchless(wd_nat, wd_sp.dtype, axis=1) if wd_sp.is_float_unquantized else None)
+        k_q8k_d = compute_q8k_safe_k_lo(pk_d * pk_d, tau=q8k_tau)
+        kl_d, kh_d = safe_dual_po2_interval(
+            bd["axis_min"] if bd else torch.full((wd_o.shape[1],), 64, device=device, dtype=torch.int32),
+            bd["axis_max"] if bd else torch.full((wd_o.shape[1],), 190, device=device, dtype=torch.int32),
+            bd["exp_max"] if bd else 254,
+            wu_r_st["axis_min"] if wu_r_st else None, wu_r_st["axis_max"] if wu_r_st else None,
+            wu_r_st["exp_max"] if wu_r_st else 254, k_q8k_d, cap_lo=-3, cap_hi=6,
+        )
+        s_d, _, _, l_id = search_po2([wd_o], imp_d, kl_d, kh_d, use_cd=False)
+        perm_d = None
+        if allow_perm and wd_o.shape[1] % 256 == 0 and wd_o.shape[1] >= 512:
+            p_cand = row_profile_superblock_cluster(wd_o, imp_d, seed=1000 + lid)
+            s_p, _, _, l_p = search_po2([wd_o[:, p_cand]], imp_d[p_cand], kl_d[p_cand], kh_d[p_cand], use_cd=False)
+            if l_p < l_id * 0.999:
+                perm_d = p_cand
+                s_d = s_p
+        if perm_d is not None:
+            wg_n = wg_s[perm_d]
+            wu_n = (wu_s[perm_d]) / s_d[:, None]
+            wd_n = wd_o[:, perm_d] * s_d[None, :]
+            imp_d_post = imp_d[perm_d] / (s_d * s_d)
+        else:
+            wg_n = wg_s
+            wu_n = wu_s / s_d[:, None]
+            wd_n = wd_o * s_d[None, :]
+            imp_d_post = imp_d / (s_d * s_d)
+
+        manifest["ffn"] = {
+            "s_fn": s_fn.cpu(),
+            "s_d": s_d.cpu(),
+            "perm_d": perm_d.cpu() if perm_d is not None else None,
+        }
+        if sw_u.fused_gate_up_key:
+            mckp_ready[sw_u.fused_gate_up_key] = (torch.cat([wg_n, wu_n], dim=0), imp_f_post)
+        else:
+            mckp_ready[sw_u.gate_key] = (wg_n, imp_f_post)
+            mckp_ready[sw_u.up_key] = (wu_n, imp_f_post)
+        mckp_ready[sw_u.down_key] = (wd_n, imp_d_post)
+
+    return manifest, mckp_ready, diag
 
 
-if __name__ == "__main__":
-    main()
+@torch.no_grad()
+def _transport_gamma_rope_so2(
+    gamma: torch.Tensor,
+    phi: torch.Tensor,
+    scale: torch.Tensor | None,
+    n_heads: int,
+    n_kv: int,
+    hd: int,
+    neox: bool,
+    is_k: bool,
+) -> torch.Tensor:
+    """Analytically transport diagonal Output-Fisher through RoPE SO(2) pair rotation & optional scaling."""
+    g = gamma.float().reshape(n_heads, hd).clone()
+    half = hd // 2
+    grp = n_heads // max(n_kv, 1)
+    phi_h = phi.to(g.device).float().repeat_interleave(grp, dim=0) if not is_k else phi.to(g.device).float()
+    c2 = torch.cos(phi_h) ** 2
+    s2 = torch.sin(phi_h) ** 2
+    if neox:
+        g1, g2 = g[:, :half], g[:, half:]
+        g1n = c2 * g1 + s2 * g2
+        g2n = s2 * g1 + c2 * g2
+        if scale is not None:
+            sc = scale.to(g.device).float()
+            sc_h = sc.repeat_interleave(grp, dim=0) if not is_k else sc
+            # W_Q' = sc * R W_Q => gamma_Q' = gamma_Q / sc^2; W_K' = (1/sc) * R W_K => gamma_K' = sc^2 * gamma_K
+            mult = (sc_h * sc_h) if is_k else (1.0 / (sc_h * sc_h).clamp(min=1e-12))
+            g1n, g2n = g1n * mult, g2n * mult
+        out = torch.cat([g1n, g2n], dim=-1)
+    else:
+        g1, g2 = g[:, 0::2], g[:, 1::2]
+        g1n = c2 * g1 + s2 * g2
+        g2n = s2 * g1 + c2 * g2
+        if scale is not None:
+            sc = scale.to(g.device).float()
+            sc_h = sc.repeat_interleave(grp, dim=0) if not is_k else sc
+            mult = (sc_h * sc_h) if is_k else (1.0 / (sc_h * sc_h).clamp(min=1e-12))
+            g1n, g2n = g1n * mult, g2n * mult
+        out = torch.stack([g1n, g2n], dim=-1).flatten(-2)
+    return out.reshape(-1).clamp(min=1e-18)
+
+
+def _write_state_to_gguf(
+    store: GGUFWeightStore,
+    out_p: Path,
+    state: CandidateState,
+    alignment: int = 256,
+) -> None:
+    """
+    Strictly sequential single-pass execution-order aligned GGUF write.
+    Writes EVERY tensor in `state.packed_overrides` (including E2E-polished quantized-input tensors!)
+    and streams untouched COPY tensors verbatim from source!
+    """
+    writer = store.open_streaming_writer(
+        out_p, optimize_layout=True, alignment=alignment, qtype_overrides=state.alloc,
+    )
+    copy_buf = bytearray(8 * 1024 * 1024)
+    mv = memoryview(copy_buf)
+    ordered = sorted(writer.t_dst_off.items(), key=lambda kv: kv[1][0])
+    try:
+        for name, (dst_off, nb, dst_qt) in ordered:
+            if name in state.packed_overrides:
+                raw_b, _ = state.packed_overrides.pop(name)
+                writer.write_tensor(name, raw_b)
+                del raw_b
+                continue
+            if name in state.fp32_overrides:
+                tens = state.fp32_overrides.pop(name)
+                writer.write_tensor(name, tens)
+                del tens
+                continue
+            _, _, src_qt, src_off, src_nb = store.index.tensors[name]
+            assert src_qt == dst_qt and src_nb == nb, f"Untouched {name} qtype mismatch ({src_qt}->{dst_qt})"
+            store._file.seek(src_off)
+            if dst_off > writer._file_len and (dst_off - writer._file_len) <= 4096:
+                writer.fio.seek(writer._file_len)
+                _safe_write_chunks(writer.fio, b"\x00" * (dst_off - writer._file_len))
+            else:
+                writer.fio.seek(dst_off)
+            rem = nb
+            while rem > 0:
+                cn = min(rem, len(copy_buf))
+                nread = store._file.readinto(mv[:cn])
+                assert nread == cn
+                _safe_write_chunks(writer.fio, mv[:cn])
+                rem -= cn
+            if dst_off + nb > writer._file_len:
+                writer._file_len = dst_off + nb
+            writer.written.add(name)
+        writer.finalize()
+    except Exception:
+        writer.fio.close()
+        raise
+
+
+def _shrink_imp_vec(imp: torch.Tensor, eta: float) -> torch.Tensor:
+    if eta <= 0.0:
+        return imp
+    mean_v = float(imp.float().mean().clamp(min=1e-12).item())
+    return ((1.0 - eta) * imp.float() + eta * mean_v).clamp(min=1e-12)

@@ -225,7 +225,7 @@ def _sysinfo_cpu_fallback() -> dict[str, Any]:
     import cuda_fused_ops
     import universal_kernels
     from verifopt_sdk import _get_ram_info_gb, _resolve_rust_checker, _resolve_tool
-    from verif_pipeline_v12 import V12_DEFAULT_ENABLE_QUAD_PERM, V12_DEFAULT_ENABLE_SIBLING_COMP
+    from verif_pipeline import DEFAULT_ENABLE_QUAD_PERM, DEFAULT_ENABLE_SIBLING_COMP
 
     du = shutil.disk_usage(REPO_ROOT)
     rust_path = _resolve_rust_checker()
@@ -247,7 +247,7 @@ def _sysinfo_cpu_fallback() -> dict[str, Any]:
             "label": lv["label"],
             "description": lv["description"],
             "speed_mode": lv["speed_mode"],
-            "use_dual_mckp": lv["use_v10_dual_mckp"],
+            "use_dual_mckp": lv["use_dual_mckp"],
         }
         for lv in VERIFOPT_LEVELS.values()
     ]
@@ -303,8 +303,8 @@ def _sysinfo_cpu_fallback() -> dict[str, Any]:
             "calib_mode": "fair_intrinsic",
             "fair_kappa_max": 2000.0,
             "fair_fisher_floor": 0.15,
-            "enable_sibling_comp": V12_DEFAULT_ENABLE_SIBLING_COMP,
-            "enable_quad_perm": V12_DEFAULT_ENABLE_QUAD_PERM,
+            "enable_sibling_comp": DEFAULT_ENABLE_SIBLING_COMP,
+            "enable_quad_perm": DEFAULT_ENABLE_QUAD_PERM,
             "storage_mode": "auto",
             "alignment": 256,
         },

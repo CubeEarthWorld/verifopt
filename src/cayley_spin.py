@@ -1,5 +1,5 @@
 """
-VerifOpt V5 — Group-Theoretic Learned Cayley Orthogonal Rotations SO(d) (`cayley_spin.py`).
+VerifOpt — Group-Theoretic Learned Cayley Orthogonal Rotations SO(d) (`cayley_spin.py`).
 
 Implements three topology-safe exact/certified Lie-group rotation modes:
   1. Attention (V, O) Per-KV-Head Learned Cayley Q_h(A_h) = H_d (I - A_h)(I + A_h)^{-1} in SO(d_head)
@@ -22,7 +22,7 @@ from typing import Any
 import torch
 
 from ggml_codec import sim_quant_dequant_gpu
-from verif_opt_v3 import make_walsh_hadamard
+from verif_opt import make_walsh_hadamard
 
 
 def cayley_orthogonal(
@@ -487,94 +487,6 @@ def build_global_cayley(
     return cayley_orthogonal(M.to(device=device, dtype=torch.float32), Q0=Q0)
 
 
-def build_isospectral_block_cayley(
-    gamma_out: torch.Tensor,
-    keep_id: int = 128,
-    block_size: int = 32,
-    M_blocks: torch.Tensor | None = None,
-    use_hadamard_init: bool = True,
-    permute_residual: bool = True,
-    ortho_tol: float = 1e-5,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
-    """
-    Build Certified gamma_out-Isospectral Block-Cayley orthogonal matrix Q in SO(D) for Tied Pre-Norm models:
-      - Pins the `keep_id` most extreme gamma_out channels (keep_id//2 smallest + remainder largest) to I_{keep_id} (0.0 error!).
-      - Sorts remaining (D - keep_id) channels into K = (D - keep_id)//block_size contiguous isospectral blocks.
-      - Applies Q_k = Q0 (I - A_k)(I + A_k)^{-1} in SO(block_size) inside each block.
-      - If permute_residual=True: Q = blkdiag(I_{keep_id}, Q_1, ..., Q_K) @ P (aligns blocks to 32-elem GGML sub-blocks!).
-      - Else: Q = P^T @ blkdiag(I_{keep_id}, Q_1, ..., Q_K) @ P (preserves original channel positions).
-
-    Returns: (Q: (D, D), perm: (D,), gamma_new: (D,), cert_stats).
-    """
-    dev = gamma_out.device
-    g = gamma_out.float().reshape(-1)
-    D = g.numel()
-    assert 0 <= keep_id < D and (D - keep_id) % block_size == 0, (
-        f"D={D}, keep_id={keep_id}, block_size={block_size} invalid!"
-    )
-    K = (D - keep_id) // block_size
-    order = torch.argsort(g)
-    lo_n = keep_id // 2
-    hi_n = keep_id - lo_n
-    id_idx = torch.cat([order[:lo_n], order[D - hi_n :]]) if keep_id > 0 else order[:0]
-    rot_idx = order[lo_n : D - hi_n]
-    perm = torch.cat([id_idx, rot_idx])  # new_idx -> old_idx
-
-    is_pow2 = block_size > 1 and (block_size & (block_size - 1)) == 0
-    Q0_b = make_walsh_hadamard(block_size, device=dev) if (use_hadamard_init and is_pow2) else torch.eye(block_size, device=dev)
-    if M_blocks is None:
-        Q_blks = Q0_b.unsqueeze(0).expand(K, block_size, block_size).clone()
-    else:
-        Q_blks = cayley_orthogonal(M_blocks.to(device=dev, dtype=torch.float32), Q0=Q0_b)
-
-    # Assemble block-diagonal B = blkdiag(I_{keep_id}, Q_1, ..., Q_K)
-    B = torch.zeros((D, D), device=dev, dtype=torch.float32)
-    if keep_id > 0:
-        B[:keep_id, :keep_id] = torch.eye(keep_id, device=dev, dtype=torch.float32)
-    for k in range(K):
-        s = keep_id + k * block_size
-        B[s : s + block_size, s : s + block_size] = Q_blks[k]
-
-    # Exact permutation matrix action: (B @ P)[:, old_j] = B[:, inv_perm[old_j]]
-    inv_perm = torch.empty_like(perm)
-    inv_perm[perm] = torch.arange(D, device=dev)
-    if permute_residual:
-        Q = B[:, inv_perm]
-        g_perm = g[perm]
-        g_rot_blks = g_perm[keep_id:].reshape(K, block_size)
-        blk_means = g_rot_blks.mean(dim=1, keepdim=True)
-        gamma_new = torch.cat([g_perm[:keep_id], blk_means.expand_as(g_rot_blks).reshape(-1)])
-    else:
-        Q = B[inv_perm][:, inv_perm]
-        g_rot_blks = g[rot_idx].reshape(K, block_size)
-        blk_means = g_rot_blks.mean(dim=1, keepdim=True)
-        gamma_new = g.clone()
-        gamma_new[rot_idx] = blk_means.expand_as(g_rot_blks).reshape(-1)
-
-    with torch.no_grad():
-        rel_stds = g_rot_blks.std(dim=1) / blk_means.squeeze(1).abs().clamp(min=1e-6)
-        # Exact tied-embedding commutator error: ||Q^T diag(gamma_new) Q - diag(gamma_out)||_2
-        # Since Q_k^T (mu_k I) Q_k = mu_k I, the matrix difference is diagonal with entries (gamma_blk_mean - gamma_orig)!
-        eff_diag = (Q.T * gamma_new.unsqueeze(0)) @ Q
-        comm_diff = eff_diag - torch.diag(g)
-        comm_l2 = float(torch.linalg.norm(comm_diff, ord=2).item())
-        comm_max = float(comm_diff.abs().amax().item())
-        oerr = ortho_inf_error(Q)
-        assert oerr <= ortho_tol, f"Block-Cayley orthogonality error {oerr:.3e} > {ortho_tol}"
-
-    cert = {
-        "D": D,
-        "keep_id": keep_id,
-        "block_size": block_size,
-        "n_blocks": K,
-        "permute_residual": permute_residual,
-        "ortho_inf_err": oerr,
-        "mean_gamma_rel_std": float(rel_stds.mean().item()),
-        "max_gamma_rel_std": float(rel_stds.max().item()),
-        "commutator_l2_err": comm_l2,
-        "commutator_max_abs": comm_max,
-    }
-    return Q, perm, gamma_new, cert
 
 
 def optimize_isospectral_block_cayley(

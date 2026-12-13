@@ -1,5 +1,5 @@
 """
-VerifOpt V5 — GPU Power-Iteration Spectral Norm & Full L-Layer Recursive Lipschitz Bounds (`spectral_bounds.py`).
+VerifOpt — GPU Power-Iteration Spectral Norm & Full L-Layer Recursive Lipschitz Bounds (`spectral_bounds.py`).
 
 Provides:
   1. Fast vectorized GPU Block Power Iteration (`spectral_norm_power_iter`, 25 iters, <1.5 ms/tensor,
@@ -11,7 +11,7 @@ Provides:
      `||gamma||_inf / rms_min`) + empirical residual contraction factor rho_l.
   4. Log-space safe L-layer recursive worst-case cross-layer bound (zero overflow even for 40-80L models!):
        E_L^worst = (prod_{j=0}^{L-1} L_j) * E_0 + sum_{l=0}^{L-1} (prod_{j=l+1}^{L-1} L_j) * eps_l
-  5. Calibrated residual-spectral sensitivity weight Lambda_l for V5 Certified Asymmetric Bit Allocation.
+  5. Calibrated residual-spectral sensitivity weight Lambda_l for  Certified Asymmetric Bit Allocation.
   6. Compact `<model>.spectral_cert.json` certificate emitter.
 """
 from __future__ import annotations
@@ -264,7 +264,7 @@ def compute_calibrated_spectral_weights(
 ) -> list[float]:
     """
     Compute well-conditioned Calibrated Residual-Spectral Sensitivity Weight Lambda_l per layer
-    for V5's Certified Error-Bounded Asymmetric Bit Allocator!
+    for 's Certified Error-Bounded Asymmetric Bit Allocator!
 
     Combines:
       1. Empirical residual-branch injection ratio r_l = RMS(branch_out_l) / RMS(h_{l+1})

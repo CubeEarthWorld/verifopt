@@ -1,5 +1,5 @@
 """
-VerifOpt V3 — Live Empirical Per-Qtype Hardware Calibrator (`hw_calibrator.py`).
+VerifOpt — Live Empirical Per-Qtype Hardware Calibrator (`hw_calibrator.py`).
 
 Synthesizes minimal L2-exceeding (>120 MiB vs 48 MiB GB203 L2) valid Llama micro-GGUFs
 with finite block scales for every GGML candidate type and benchmarks ALL of them in a

@@ -1,5 +1,5 @@
 """
-VerifOpt V13 — Comprehensive Unit & Schema Verification Suite (`test_universal_diffusion.py`).
+VerifOpt — Comprehensive Unit & Schema Verification Suite (`test_universal_diffusion.py`).
 
 Tests:
   1. Strict IEEE-754 CUDA vs PyTorch parity across all 4 new universal primitives + bit-packing + MCKP

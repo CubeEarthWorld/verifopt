@@ -1,8 +1,8 @@
 """
-VerifOpt V8 — Coupled Alternating Scale-LDLQ with Multi-Clip Beam + Exact Runtime
+VerifOpt — Coupled Alternating Scale-LDLQ with Multi-Clip Beam + Exact Runtime
 Q8_K (256-elem) & Q8_1 (32-elem) Activation Quantization Simulator (`coupled_ldlq_q8k.py`).
 
-Key V8 Algorithmic Upgrades (100% unmodified llama.cpp tensor layout, 0.0e+00 diff vs gguf.quants.dequantize):
+Key  Algorithmic Upgrades (100% unmodified llama.cpp tensor layout, 0.0e+00 diff vs gguf.quants.dequantize):
   1. Exact Vectorized Runtime Activation Quantizers (with STE pass-through for E2E polish):
        - `sim_act_q8k(x)`:  256-elem symmetric block (FP32 scale = amax / 127, q in [-127, 127])
        - `sim_act_q8_1(x)`: 32-elem symmetric block  (FP16 stored scale = amax / 127, q in [-127, 127])
@@ -22,7 +22,7 @@ Key V8 Algorithmic Upgrades (100% unmodified llama.cpp tensor layout, 0.0e+00 di
            * Iter 2 (and optional Iter 3 from CD-polished scales): Re-runs Schur-LDLQ from original `W_pre`
              on the refitted grid + Full-H_eff CD.
            * Strict Per-Row Monotonic Selection: keeps `argmin(loss)` per row at every step -> mathematically
-             guarantees `loss_V8[r] <= loss_init[r]` on 100% of rows & super-blocks!
+             guarantees `loss[r] <= loss_init[r]` on 100% of rows & super-blocks!
 """
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ def qtype_act_mode(qtype: str | None) -> str:
 def resolve_act_mode(qtype: str | None, policy: str = "mixed") -> str:
     """
     Resolve runtime activation quantization mode for `qtype` under `policy`:
-      - "none":  FP32 activations (V7 baseline)
+      - "none":  FP32 activations ( baseline)
       - "mixed": exact `qtype_act_mode(qtype)` (Q8_K for K/IQ, Q8_1 for 32-elem, none for float)
       - "q8_1":  Q8_1 (32-elem) for ALL quantized weights (matches llama.cpp CUDA mmq/mmvq!)
       - "q8_K":  Q8_K (256-elem) for ALL quantized weights
@@ -556,7 +556,7 @@ def build_coupled_schedule(
             precompute_h4_inverses,
         )
 
-        # V11 Fully Batched Super-Block Schedule: 1 batched TRSM + 1 batched Reversed Cholesky + 1 batched P_full!
+        #  Fully Batched Super-Block Schedule: 1 batched TRSM + 1 batched Reversed Cholesky + 1 batched P_full!
         U_SS_all = U.reshape(n_outer, B_outer, n_outer, B_outer).diagonal(dim1=0, dim2=2).permute(2, 0, 1).contiguous()
         U_inv_all = torch.linalg.solve_triangular(U_SS_all, eye_B.unsqueeze(0).expand(n_outer, B_outer, B_outer), upper=True)
         H_eff_all = torch.bmm(U_inv_all, U_inv_all.transpose(-1, -2))
@@ -742,7 +742,7 @@ def _run_sb_ldlq_fast(
         W_sb = W_pre
         g_use = grid
 
-    # V11 Fused 1-Launch IEEE-754 CUDA Kernel (125x-245x faster, 0 bit diff vs PyTorch!)
+    #  Fused 1-Launch IEEE-754 CUDA Kernel (125x-245x faster, 0 bit diff vs PyTorch!)
     from cuda_fused_ops import cuda_fused_available, fused_sb_ldlq_256
     if cuda_fused_available(dev) and B <= 256 and (B % 32 == 0) and sb_sched.P_full is not None:
         res_cu = fused_sb_ldlq_256(
@@ -823,7 +823,7 @@ def _sb_scale_headers_differ(blk_a: torch.Tensor, blk_b: torch.Tensor, qtype: st
 
 
 # ---------------------------------------------------------------------------
-# 5. V8/V11 Coupled Alternating Scale-LDLQ + Multi-Clip Beam + ActOrder
+# 5.  Coupled Alternating Scale-LDLQ + Multi-Clip Beam + ActOrder
 # ---------------------------------------------------------------------------
 @torch.no_grad()
 def coupled_ldlq_quantize_and_pack_gpu(
@@ -841,12 +841,12 @@ def coupled_ldlq_quantize_and_pack_gpu(
     row_weights: torch.Tensor | None = None,
 ) -> tuple[bytes, torch.Tensor, dict[str, Any]]:
     """
-    VerifOpt V8 Coupled Alternating Scale-LDLQ with Multi-Clip Beam & Zero-Layout-Change ActOrder!
+    VerifOpt Coupled Alternating Scale-LDLQ with Multi-Clip Beam & Zero-Layout-Change ActOrder!
 
     Mathematically guarantees:
       1. Per-row monotonic selection across multi-clip beam, outer scale-LDLQ iterations, AND GPU RTN:
-            L_r(W_hat_V8) <= L_r(W_hat_iter1) <= L_r(W_hat_RTN)   for 100% of rows r!
-      2. Exact 0.0e+00 round-trip diff vs `gguf.quants.dequantize` across ALL 9 `V4_PACKABLE_QTYPES`!
+            L_r(W_hat) <= L_r(W_hat_iter1) <= L_r(W_hat_RTN)   for 100% of rows r!
+      2. Exact 0.0e+00 round-trip diff vs `gguf.quants.dequantize` across ALL 9 `PACKABLE_QTYPES`!
       3. Zero disk tensor layout changes (100% unmodified llama.cpp b13043 compatible!).
     """
     w_eval = w_target if w_target is not None else w_orig
@@ -999,7 +999,7 @@ def _coupled_ldlq_quantize_and_pack_gpu_body(
                             best_wh = torch.where(m.view(O, 1), wh_l, best_wh)
                             best_wcomp = torch.where(m.view(O, 1), wcomp_c, best_wcomp)
                 else:
-                    # V11 Zero-Repack / Zero-Dequant Multi-Clip Beam: compare exact in-register W_hat, pack ONCE!
+                    #  Zero-Repack / Zero-Dequant Multi-Clip Beam: compare exact in-register W_hat, pack ONCE!
                     best_hdr = None
                     best_codes = None
                     for cm in eff_clips:
@@ -1023,14 +1023,14 @@ def _coupled_ldlq_quantize_and_pack_gpu_body(
                 if qtype in ("q4_0", "iq4_nl") and (B_outer % 32 == 0):
                     if sb_sc.ldlq32_cache is None:
                         sb_sc.ldlq32_cache = build_32blk_ldlq_cache(H_eff, use_block_act_order=use_act_order)
-                    blk_v10, wh_v10 = q40_iq4nl_coupled_5pt_sb_ldlq(
+                    blk, wh = q40_iq4nl_coupled_5pt_sb_ldlq(
                         W_pre, H_eff, qtype, use_block_act_order=use_act_order, ldlq32_cache=sb_sc.ldlq32_cache
                     )
-                    l_v10 = _sb_row_h_loss(wh_v10, W_pre, H_eff)
-                    mv = l_v10 < best_sb_loss
-                    best_sb_loss = torch.where(mv, l_v10, best_sb_loss)
-                    best_blk = torch.where(mv.view(O, 1, 1), blk_v10, best_blk)
-                    best_wh = torch.where(mv.view(O, 1), wh_v10, best_wh)
+                    l = _sb_row_h_loss(wh, W_pre, H_eff)
+                    mv = l < best_sb_loss
+                    best_sb_loss = torch.where(mv, l, best_sb_loss)
+                    best_blk = torch.where(mv.view(O, 1, 1), blk, best_blk)
+                    best_wh = torch.where(mv.view(O, 1), wh, best_wh)
 
             assert best_blk is not None and best_wh is not None and best_sb_loss is not None
 
@@ -1160,17 +1160,17 @@ def _coupled_ldlq_quantize_and_pack_gpu_body(
                     E_disk = torch.linalg.solve_triangular(sb_sc.U_SS, W_pre - best_wh, upper=True, left=False)
                     W_p[:, c1:].addmm_(E_disk, sched.U[c0:c1, c1:], alpha=-1.0)
 
-        w_hat_v8 = torch.cat(what_sbs_perm, dim=1)
-        raw_v8 = torch.cat(packed_sbs_perm, dim=1)  # (O, n_outer * n_native_per_outer, ts)
-        row_loss_v8 = _hessian_row_losses(w2d, w_hat_v8, H_f)
+        w_hat = torch.cat(what_sbs_perm, dim=1)
+        raw = torch.cat(packed_sbs_perm, dim=1)  # (O, n_outer * n_native_per_outer, ts)
+        row_loss = _hessian_row_losses(w2d, w_hat, H_f)
 
-        better_row = torch.isfinite(row_loss_v8) & (row_loss_v8 < best_row_loss)
+        better_row = torch.isfinite(row_loss) & (row_loss < best_row_loss)
         if bool(better_row.any().item()):
-            best_row_loss = torch.where(better_row, row_loss_v8, best_row_loss)
-            best_w_hat = torch.where(better_row.unsqueeze(-1), w_hat_v8, best_w_hat)
-            best_raw_blocks = torch.where(better_row.view(O, 1, 1), raw_v8, best_raw_blocks)
+            best_row_loss = torch.where(better_row, row_loss, best_row_loss)
+            best_w_hat = torch.where(better_row.unsqueeze(-1), w_hat, best_w_hat)
+            best_raw_blocks = torch.where(better_row.view(O, 1, 1), raw, best_raw_blocks)
             best_loss = float((best_row_loss * rw).sum().item()) if rw is not None else float(best_row_loss.sum().item())
-            best_method = "ldlq_v8_coupled_4d" if qtype in ("iq3_s", "iq3_xxs") else "ldlq_v8_coupled"
+            best_method = "ldlq_coupled_4d" if qtype in ("iq3_s", "iq3_xxs") else "ldlq_coupled"
             best_beta = sched.beta_used
             if float(better_row.float().mean().item()) > 0.90:
                 break

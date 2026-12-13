@@ -1,4 +1,4 @@
-// VerifOpt V4 — Zero-TCB Direct Disk-Byte & Why3-Extracted C Core Parallel Verifier (Rust + C)
+// VerifOpt — Zero-TCB Direct Disk-Byte & Why3-Extracted C Core Parallel Verifier (Rust + C)
 // Tier-1 decision core is machine-extracted verbatim via `why3 extract -D c` from
 // `why3/code_audit.mlw::VerifiedReflectionCoreC` -> `tools/verif_core_extracted.c` and
 // statically linked via `extern "C"` (closing TCB Gap 4).
@@ -424,7 +424,7 @@ fn check_tensor_cert_i64(t: &TensorWitness) -> bool {
 }
 
 #[inline(always)]
-fn check_layer_cert_v3(l: &LayerCert) -> bool {
+fn check_layer_cert(l: &LayerCert) -> bool {
     unsafe {
         check_layer_cert_c(
             i64::from(l.n_tensors),
@@ -665,7 +665,7 @@ fn parse_bool_strict(s: &str, field: &str) -> Result<bool, String> {
     }
 }
 
-fn parse_tsv_v3(content: &str) -> Result<VcertBundle, String> {
+fn parse_tsv(content: &str) -> Result<VcertBundle, String> {
     let mut layers = Vec::new();
     let mut tensors = Vec::new();
     for (lineno, raw) in content.lines().enumerate() {
@@ -719,7 +719,7 @@ fn parse_tsv_v3(content: &str) -> Result<VcertBundle, String> {
             _ => {
                 // Reject legacy 12-column malformed or unknown rows with clear error
                 if cols.len() == 12 {
-                    // Legacy V2 TSV support with V3 strict i64 + min_k<=max_k checks!
+                    // Legacy TSV support with strict i64 + min_k<=max_k checks!
                     let lid: u32 = cols[0].parse().map_err(|_| format!("line {}: bad layer", lineno + 1))?;
                     tensors.push(TensorWitness {
                         name: format!("layer_{}_{}", lid, cols[1]),
@@ -774,7 +774,7 @@ fn load_witness(path: &Path) -> Result<VcertBundle, String> {
         parse_vcert_binary(&bytes)
     } else {
         let s = std::str::from_utf8(&bytes).map_err(|_| "invalid utf8 in witness TSV")?;
-        parse_tsv_v3(s)
+        parse_tsv(s)
     }
 }
 
@@ -1680,7 +1680,7 @@ fn verify_tier1(bundle: &VcertBundle) -> (bool, usize, usize, f64, f64, Option<S
 
     // Deterministic ordered 1x-per-layer reduction (fixes B20!)
     for l in &bundle.layers {
-        if check_layer_cert_v3(l) {
+        if check_layer_cert(l) {
             valid_l += 1;
             sum_b += l.mse_before;
             sum_a += l.mse_after;
@@ -2314,7 +2314,7 @@ fn run_disk_quant(
     }
 
     let all_names: Vec<String> = dst_m.tensors.keys().cloned().collect();
-    // V11 Zero-Crate Work-Stealing + Row-Chunking for Large Tensors (e.g. 128K-row token_embd!):
+    // Zero-Crate Work-Stealing + Row-Chunking for Large Tensors (e.g. 128K-row token_embd!):
     // Splits tensors with nrows > 1024 across threads while hashing each tensor's full `db` once
     // (100% bitwise-identical Merkle SHA-256, ~5x faster wall-clock!).
     let mut jobs: Vec<(usize, usize, usize, bool)> = Vec::new();

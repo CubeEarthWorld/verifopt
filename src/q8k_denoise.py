@@ -1,8 +1,8 @@
 """
-VerifOpt V9 — Zero-Weight-Loss Compressed-Domain Q8_K/Q8_1 Denoising (`q8k_denoise.py`).
+VerifOpt — Zero-Weight-Loss Compressed-Domain Q8_K/Q8_1 Denoising (`q8k_denoise.py`).
 
 First-principles composable post-optimization for ALREADY-QUANTIZED GGUFs
-(ZERO BF16 reference, ZERO Unsloth-specific code, ZERO weight code requantization!):
+(ZERO BF16 reference, ZERO vendor-specific code, ZERO weight code requantization!):
 
   Stage A — Bit-Exact Compressed-Domain Block Po2 Shift (0.0 Weight-Product Distortion!):
     For every quantized consumer group (Q4_K / Q5_K / Q6_K / IQ4_XS / Q4_0 / IQ4_NL / Q8_0 /
@@ -66,8 +66,8 @@ from output_fisher import (
     rmsnorm_diff,
     run_streaming_final_hidden,
 )
-from verif_opt_v3 import _extract_fields
-from verif_pipeline_v7 import _write_state_to_gguf_v7
+from verif_opt import _extract_fields
+from verif_pipeline_core import _write_state_to_gguf
 from weight_store import GGUFWeightStore, TensorSpec, open_weight_store
 from why3_cert import verify_disk_quant_rust
 
@@ -270,7 +270,7 @@ def run_stage_a_compressed_po2_denoise(
     alloc = {k: sp.quant_scheme for k, sp in specs.items() if sp.quant_scheme is not None}
     state = CandidateState(alloc=alloc)
     if topo.norm_offset != 0.0:
-        # Gemma (1+w) offset norms cannot absorb exact Po2 shift without altering mantissa bits of w!
+        # offset (1+w) offset norms cannot absorb exact Po2 shift without altering mantissa bits of w!
         return state, {
             "stage": "A_compressed_po2",
             "skipped_reason": "norm_offset_nonzero",
@@ -956,7 +956,7 @@ def run_q8k_denoise_preserve_codes(
 
         # Write 256B execution-order GGUF with 100% preserved qtypes & weight codes!
         write_tensor_type_file(final_state.alloc, spec_p)
-        _write_state_to_gguf_v7(store, out_p, final_state)
+        _write_state_to_gguf(store, out_p, final_state)
 
     layout_audit = verify_gguf_execution_layout(out_p, expected_alignment=256)
     dq_res = verify_disk_quant_rust(src_p, out_p, spec_p)
@@ -965,7 +965,7 @@ def run_q8k_denoise_preserve_codes(
     total_s = time.perf_counter() - t0
     out_mib = out_p.stat().st_size / (1024 * 1024)
     summary = {
-        "version": "VerifOpt V9 Compressed-Domain Q8_K Denoise (--preserve-codes)",
+        "version": "VerifOpt Compressed-Domain Q8_K Denoise (--preserve-codes)",
         "src": str(src_p),
         "out": str(out_p),
         "preserve_codes": True,

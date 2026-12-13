@@ -1,7 +1,7 @@
 """
-VerifOpt V12 — Grand Synthesis Capstone Unified Pipeline (`verif_pipeline_v12.py`).
+VerifOpt — Grand Synthesis Capstone Unified Pipeline (`verif_pipeline.py`).
 
-Synthesizes every empirically proven winner from V1-V11 plus V12 structure-preserving
+Synthesizes every empirically proven winner from V1- plus  structure-preserving
 techniques into a single cross-platform (Windows + Linux) engine:
   - Degradation Tolerance Levels 0..4 (formally verified in Why3 Module 32):
       Level 0 (lossless) : Bit-exact Po2 gauge + 256B layout + Rust `disk-exact` on FP/BF16,
@@ -12,11 +12,11 @@ techniques into a single cross-platform (Windows + Linux) engine:
       Level 3 (turbo)    : Max GPU prefill/decode speed (`pp512`/`tg128`) beating Official OOD KLD.
       Level 4 (ultra)    : Sub-4-bit extreme compression (~3.7-3.8 bpw, 4D-lattice IQ3_XXS/IQ3_S).
   - Universal format support via `WeightStore` & `arch_graph` (GGUF, Safetensors single &
-    sharded, MLX, PyTorch, NPZ; zero hardcoded model names or Unsloth recipes!).
+    sharded, MLX, PyTorch, NPZ; zero hardcoded model names or vendor recipes!).
   - Strict IEEE-754 arithmetic (`--fmad=false` CUDA library with automatic PyTorch fallback,
     `allow_tf32=False` inside calibration/Gram/QEP/LDLQ/Cayley), mandatory `--calib-mode fair_intrinsic`
     zero-external-corpus default (`kappa_max=2000.0`, `tau_fair=0.15`).
-  - Optional V12 structure-preserving passes:
+  - Optional  structure-preserving passes:
       * Algorithm A (`enable_sibling_comp`): Sibling-Coupled Bilinear Compensation (`ffn_gate -> ffn_up`)
       * Algorithm B (`enable_quad_perm`): 4D Quad-Aligned SwiGLU Neuron Permutation (`iq3_xxs`/`iq3_s`)
 """
@@ -33,26 +33,26 @@ import torch
 
 import cuda_fused_ops
 from arch_graph import build_arch_graph
-from ggml_codec import GGML_SPECS, V4_PACKABLE_QTYPES
+from ggml_codec import GGML_SPECS, PACKABLE_QTYPES
 from mckp_planner import InfeasibleBudgetError, SPEED_PRESETS
 from q8k_denoise import run_q8k_denoise_preserve_codes
-from verif_opt_v3 import optimize_model_v3
-from verif_pipeline_v8 import run_pipeline_v8
+from verif_opt import optimize_model
+from verif_pipeline_core import run_pipeline_core
 from weight_store import GGUFWeightStore, open_weight_store
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Updated from full Why3 Z3 verification logs (`results/why3_v12_theorems.log`, `results/why3_v12_audit.log`)
-WHY3_V12_THEOREMS_VALID = 1757
-WHY3_V12_AUDIT_VALID = 124
-WHY3_V12_TOTAL_VALID = WHY3_V12_THEOREMS_VALID + WHY3_V12_AUDIT_VALID
-WHY3_V12_AXIOMS = 0
+# Updated from full Why3 Z3 verification logs (`results/why3_theorems.log`, `results/why3_audit.log`)
+WHY3_THEOREMS_VALID = 1757
+WHY3_AUDIT_VALID = 124
+WHY3_TOTAL_VALID = WHY3_THEOREMS_VALID + WHY3_AUDIT_VALID
+WHY3_AXIOMS = 0
 
-# Empirical ablation defaults (updated strictly from `results/v12_ablations.json`)
-V12_DEFAULT_ENABLE_SIBLING_COMP = False
-V12_DEFAULT_ENABLE_QUAD_PERM = False
+# Empirical ablation defaults (updated strictly from `results/ablations.json`)
+DEFAULT_ENABLE_SIBLING_COMP = False
+DEFAULT_ENABLE_QUAD_PERM = False
 
-V12_LEVELS: dict[int, dict[str, Any]] = {
+LEVELS: dict[int, dict[str, Any]] = {
     0: {
         "level": 0,
         "name": "lossless",
@@ -62,7 +62,7 @@ V12_LEVELS: dict[int, dict[str, Any]] = {
             "or automatic --preserve-codes Q8_K Denoise on quantized GGUF (0 weight flips, 0% size change)."
         ),
         "speed_mode": "lossless",
-        "use_v10_dual_mckp": False,
+        "use_dual_mckp": False,
         "global_rot_mode": "off",
         "hw_profile_rel": "results/hw_profile.json",
         "speed_gain_pct": None,
@@ -79,8 +79,8 @@ V12_LEVELS: dict[int, dict[str, Any]] = {
         "name": "accuracy",
         "label": "Level 1 — Accuracy (Peak OOD)",
         "description": "Peak 4-Domain OOD fidelity (0 MXFP4, Balanced Coupled Scale-LDLQ + E2E polish).",
-        "speed_mode": "v7_balanced",
-        "use_v10_dual_mckp": False,
+        "speed_mode": "latency_balanced",
+        "use_dual_mckp": False,
         "global_rot_mode": "off",
         "hw_profile_rel": "results/hw_profile.json",
         "speed_gain_pct": None,
@@ -97,10 +97,10 @@ V12_LEVELS: dict[int, dict[str, Any]] = {
         "name": "speedbal",
         "label": "Level 2 — SpeedBal (Pareto Knee)",
         "description": "Optimal inference speed + OOD accuracy knee via 2D shape-exact Dual-MCKP.",
-        "speed_mode": "v10_speedbal",
-        "use_v10_dual_mckp": True,
+        "speed_mode": "speedbal",
+        "use_dual_mckp": True,
         "global_rot_mode": "block_cayley",
-        "hw_profile_rel": "results/hw_profile_v10_shapes.json",
+        "hw_profile_rel": "results/hw_profile_shapes_map.json",
         "speed_gain_pct": 5.0,
         "pp_weight": 0.35,
         "prune_speed_dominated": True,
@@ -114,11 +114,11 @@ V12_LEVELS: dict[int, dict[str, Any]] = {
         "level": 3,
         "name": "turbo",
         "label": "Level 3 — Turbo (Max Speed)",
-        "description": "Maximum GPU prefill & decode speed (pp512/tg128) while beating Official/Unsloth OOD KLD.",
-        "speed_mode": "v10_turbo",
-        "use_v10_dual_mckp": True,
+        "description": "Maximum GPU prefill & decode speed (pp512/tg128) while beating baseline OOD KLD.",
+        "speed_mode": "speed_turbo",
+        "use_dual_mckp": True,
         "global_rot_mode": "block_cayley",
-        "hw_profile_rel": "results/hw_profile_v10_shapes.json",
+        "hw_profile_rel": "results/hw_profile_shapes_map.json",
         "speed_gain_pct": 10.5,
         "pp_weight": 0.45,
         "prune_speed_dominated": True,
@@ -133,8 +133,8 @@ V12_LEVELS: dict[int, dict[str, Any]] = {
         "name": "ultra",
         "label": "Level 4 — Ultra (Sub-4-bit)",
         "description": "Sub-4-bit extreme compression (~3.7-3.8 bpw) using 4D-lattice IQ3_XXS/IQ3_S.",
-        "speed_mode": "v9_ultra",
-        "use_v10_dual_mckp": False,
+        "speed_mode": "ultra",
+        "use_dual_mckp": False,
         "global_rot_mode": "block_cayley",
         "hw_profile_rel": "results/hw_profile.json",
         "speed_gain_pct": None,
@@ -148,20 +148,20 @@ V12_LEVELS: dict[int, dict[str, Any]] = {
     },
 }
 
-LEVEL_NAME_TO_ID: dict[str, int] = {v["name"]: k for k, v in V12_LEVELS.items()}
+LEVEL_NAME_TO_ID: dict[str, int] = {v["name"]: k for k, v in LEVELS.items()}
 
 
 def resolve_level_id(level: int | str) -> int:
     if isinstance(level, int) and not isinstance(level, bool):
-        if level in V12_LEVELS:
+        if level in LEVELS:
             return level
-        raise ValueError(f"Unknown V12 level {level}. Valid levels: 0..4")
+        raise ValueError(f"Unknown  level {level}. Valid levels: 0..4")
     key = str(level).strip().lower()
-    if key.isdigit() and int(key) in V12_LEVELS:
+    if key.isdigit() and int(key) in LEVELS:
         return int(key)
     if key in LEVEL_NAME_TO_ID:
         return LEVEL_NAME_TO_ID[key]
-    raise ValueError(f"Unknown V12 level '{level}'. Valid: 0..4 or {sorted(LEVEL_NAME_TO_ID)}")
+    raise ValueError(f"Unknown  level '{level}'. Valid: 0..4 or {sorted(LEVEL_NAME_TO_ID)}")
 
 
 def compute_recommended_bpw_by_level(
@@ -233,11 +233,11 @@ def _select_candidate_qtypes(
     candidate_qtypes: list[str] | None,
 ) -> list[str]:
     if candidate_qtypes is not None:
-        return [q for q in candidate_qtypes if q in V4_PACKABLE_QTYPES]
+        return [q for q in candidate_qtypes if q in PACKABLE_QTYPES]
     if level_id == 4 or target_bpw < 4.30:
-        return list(V4_PACKABLE_QTYPES)
+        return list(PACKABLE_QTYPES)
     # First-principles Pareto pruning: >= 4.30 bpw 4-bit/5-bit/6-bit/8-bit formats strictly dominate 3-bit lattice
-    return [q for q in V4_PACKABLE_QTYPES if q not in ("iq3_s", "iq3_xxs")]
+    return [q for q in PACKABLE_QTYPES if q not in ("iq3_s", "iq3_xxs")]
 
 
 def _select_emb_min_bpw(
@@ -259,7 +259,7 @@ def _select_emb_min_bpw(
     return 4.50 if target_bpw <= 4.65 else 5.50
 
 
-def run_pipeline_v12(
+def run_pipeline(
     src_path: str | Path,
     out_path: str | Path,
     level: int | str = 2,
@@ -337,13 +337,13 @@ def run_pipeline_v12(
     cancel_event: Any | None = None,
 ) -> dict[str, Any]:
     """
-    Unified VerifOpt V12 Grand Synthesis Capstone Pipeline.
+    Unified VerifOpt Grand Synthesis Capstone Pipeline.
     Supports Degradation Levels 0..4, GGUF + all non-GGUF WeightStore formats,
     all advanced overrides, live structured `progress_cb`, and cooperative `cancel_event`.
     """
     t0 = time.perf_counter()
     level_id = resolve_level_id(level)
-    cfg = V12_LEVELS[level_id]
+    cfg = LEVELS[level_id]
     src_p = Path(src_path)
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -389,27 +389,27 @@ def run_pipeline_v12(
         # PATH 1: Level 0 on FP/BF16 (OR non-GGUF WeightStore inputs!)
         # -----------------------------------------------------------------
         if (level_id == 0 and not is_quant and not eff_preserve_codes) or (not is_gguf):
-            v3_mode = "bf16_lossless_po2" if (level_id == 0 and not is_quant) else "quant_prep"
+            mode = "bf16_lossless_po2" if (level_id == 0 and not is_quant) else "quant_prep"
             _emit(
-                "gauge_v3",
-                "Lossless Gauge (V3)" if v3_mode == "bf16_lossless_po2" else "WeightStore Gauge Prep",
+                "gauge",
+                "Lossless Gauge ()" if mode == "bf16_lossless_po2" else "WeightStore Gauge Prep",
                 10.0,
-                f"Running {v3_mode} on {fmt_name} ({topo.arch}, {topo.n_layers}L)",
+                f"Running {mode} on {fmt_name} ({topo.arch}, {topo.n_layers}L)",
             )
             cert_dir = out_p.parent
-            cert_stem = f"{out_p.stem}_v12_l{level_id}"
+            cert_stem = f"{out_p.stem}_l{level_id}"
             verify_backend = "rust_reflection" if verify_mode == "fast" else ("fast" if verify_mode == "rust_strict" else "rust_reflection")
-            verify_disk = bool(verify_mode != "off" and v3_mode == "bf16_lossless_po2")
-            res_v3 = optimize_model_v3(
+            verify_disk = bool(verify_mode != "off" and mode == "bf16_lossless_po2")
+            res = optimize_model(
                 src_p,
                 out_p,
-                mode=v3_mode,
+                mode=mode,
                 cert_stem=cert_stem,
                 verify_backend=verify_backend,
                 verify_disk=verify_disk,
                 optimize_layout=bool(is_gguf and alignment >= 256),
                 q8k_tau=q8k_tau,
-                allow_perm=allow_perm if v3_mode == "quant_prep" else False,
+                allow_perm=allow_perm if mode == "quant_prep" else False,
                 cert_dir=cert_dir,
                 json_out=None,
             )
@@ -425,25 +425,25 @@ def run_pipeline_v12(
                 "out": str(out_p),
                 "format": fmt_name,
                 "is_quant_input": is_quant,
-                "quant_backend": "v3_lossless_po2" if v3_mode == "bf16_lossless_po2" else "weight_store_gauge_prep",
-                "exact_zero_error": bool(v3_mode == "bf16_lossless_po2" and res_v3.get("gpu_bit_exact_all", False)),
+                "quant_backend": "lossless_po2" if mode == "bf16_lossless_po2" else "weight_store_gauge_prep",
+                "exact_zero_error": bool(mode == "bf16_lossless_po2" and res.get("gpu_bit_exact_all", False)),
                 "preserve_codes": False,
                 "arch": topo.arch,
                 "n_layers": topo.n_layers,
                 "output_mib": round(out_mib, 2),
                 "achieved_bpw": rec_bpw_map[0],
                 "total_elapsed_s": round(time.perf_counter() - t0, 2),
-                "v3_summary": res_v3,
-                "disk_exact_verification": res_v3.get("disk_exact_verification"),
-                "why3_cert_valid": bool(res_v3.get("why3_cert_valid", False)),
-                "v12_certificate": {
+                "summary": res,
+                "disk_exact_verification": res.get("disk_exact_verification"),
+                "why3_cert_valid": bool(res.get("why3_cert_valid", False)),
+                "certificate": {
                     "level": level_id,
                     "level_name": cfg["name"],
                     "cuda_fused": cuda_fused_ops.cuda_fused_info(),
-                    "why3_theorems_valid": WHY3_V12_THEOREMS_VALID,
-                    "why3_audit_valid": WHY3_V12_AUDIT_VALID,
-                    "why3_valid_vcs": WHY3_V12_TOTAL_VALID,
-                    "why3_axioms": WHY3_V12_AXIOMS,
+                    "why3_theorems_valid": WHY3_THEOREMS_VALID,
+                    "why3_audit_valid": WHY3_AUDIT_VALID,
+                    "why3_valid_vcs": WHY3_TOTAL_VALID,
+                    "why3_axioms": WHY3_AXIOMS,
                     "strict_ieee754_no_fast_math": True,
                     "zero_external_corpus": True,
                 },
@@ -482,16 +482,16 @@ def run_pipeline_v12(
             summary["format"] = fmt_name
             summary["is_quant_input"] = is_quant
             summary["achieved_bpw"] = rec_bpw_map[0]
-            summary["v12_certificate"] = {
+            summary["certificate"] = {
                 "level": level_id,
                 "level_name": "preserve_codes",
                 "preserve_codes": True,
                 "zero_weight_code_changes": True,
                 "cuda_fused": cuda_fused_ops.cuda_fused_info(),
-                "why3_theorems_valid": WHY3_V12_THEOREMS_VALID,
-                "why3_audit_valid": WHY3_V12_AUDIT_VALID,
-                "why3_valid_vcs": WHY3_V12_TOTAL_VALID,
-                "why3_axioms": WHY3_V12_AXIOMS,
+                "why3_theorems_valid": WHY3_THEOREMS_VALID,
+                "why3_audit_valid": WHY3_AUDIT_VALID,
+                "why3_valid_vcs": WHY3_TOTAL_VALID,
+                "why3_axioms": WHY3_AXIOMS,
                 "strict_ieee754_no_fast_math": True,
                 "zero_external_corpus": bool(calib_mode == "fair_intrinsic"),
             }
@@ -505,17 +505,17 @@ def run_pipeline_v12(
         # PATH 3: Levels 1..4 Full Coupled Scale-LDLQ + Fair-MCKP + E2E Pipeline
         # -----------------------------------------------------------------
         eff_speed_mode = speed_mode or cfg["speed_mode"]
-        eff_v10_mckp = bool(cfg["use_v10_dual_mckp"])
-        if speed_mode is not None and speed_mode not in ("v10_speedbal", "v10_turbo"):
-            eff_v10_mckp = False
+        eff_mckp = bool(cfg["use_dual_mckp"])
+        if speed_mode is not None and speed_mode not in ("speedbal", "speed_turbo"):
+            eff_mckp = False
         if speed_gain_pct is not None or target_tg_us is not None:
-            eff_v10_mckp = True
+            eff_mckp = True
 
         # High-precision (>= 6.0 bpw) automatically disables 4-bit speed pruning so Q6_K/Q8_0 dominate cleanly
         if eff_target_bpw >= 6.0 and speed_gain_pct is None and target_tg_us is None:
-            eff_v10_mckp = False
+            eff_mckp = False
             if speed_mode is None:
-                eff_speed_mode = "v7_balanced"
+                eff_speed_mode = "latency_balanced"
 
         if global_rot_mode is not None:
             eff_grot = global_rot_mode
@@ -525,7 +525,7 @@ def run_pipeline_v12(
             eff_grot = cfg["global_rot_mode"]
 
         eff_hw = _resolve_repo_path(hw_profile_path) if hw_profile_path is not None else (REPO_ROOT / cfg["hw_profile_rel"])
-        eff_sg = speed_gain_pct if speed_gain_pct is not None else (cfg["speed_gain_pct"] if eff_v10_mckp else None)
+        eff_sg = speed_gain_pct if speed_gain_pct is not None else (cfg["speed_gain_pct"] if eff_mckp else None)
         eff_ppw = pp_weight if pp_weight is not None else cfg["pp_weight"]
         eff_prune = prune_speed_dominated if prune_speed_dominated is not None else cfg["prune_speed_dominated"]
         eff_clips = coupled_clip_grid if coupled_clip_grid is not None else cfg["coupled_clip_grid"]
@@ -535,10 +535,10 @@ def run_pipeline_v12(
         eff_e2e_steps = e2e_polish_steps if e2e_polish_steps is not None else cfg["e2e_polish_steps"]
         eff_cands = _select_candidate_qtypes(level_id, eff_target_bpw, candidate_qtypes)
         eff_emb_min = _select_emb_min_bpw(level_id, eff_target_bpw, is_quant, emb_min_bpw)
-        eff_sib = V12_DEFAULT_ENABLE_SIBLING_COMP if enable_sibling_comp is None else bool(enable_sibling_comp)
-        eff_qperm = (V12_DEFAULT_ENABLE_QUAD_PERM if (level_id == 4 or eff_target_bpw < 4.30) else False) if enable_quad_perm is None else bool(enable_quad_perm)
+        eff_sib = DEFAULT_ENABLE_SIBLING_COMP if enable_sibling_comp is None else bool(enable_sibling_comp)
+        eff_qperm = (DEFAULT_ENABLE_QUAD_PERM if (level_id == 4 or eff_target_bpw < 4.30) else False) if enable_quad_perm is None else bool(enable_quad_perm)
 
-        summary = run_pipeline_v8(
+        summary = run_pipeline_core(
             src_path=src_p,
             out_path=out_p,
             target_bpw=eff_target_bpw,
@@ -594,7 +594,7 @@ def run_pipeline_v12(
             block_cayley_size=block_cayley_size,
             q8k_tau=q8k_tau,
             hw_profile_path=eff_hw,
-            use_v10_dual_mckp=eff_v10_mckp,
+            use_dual_mckp=eff_mckp,
             target_tg_us=target_tg_us,
             speed_gain_pct=eff_sg,
             pp_weight=eff_ppw,
@@ -614,20 +614,20 @@ def run_pipeline_v12(
         summary["level_name"] = cfg["name"]
         summary["format"] = fmt_name
         summary["is_quant_input"] = is_quant
-        summary["v12_certificate"] = {
+        summary["certificate"] = {
             "level": level_id,
             "level_name": cfg["name"],
-            "use_v10_dual_mckp": eff_v10_mckp,
+            "use_dual_mckp": eff_mckp,
             "speed_mode": eff_speed_mode,
             "speed_gain_pct": eff_sg,
             "pp_weight": eff_ppw,
             "enable_sibling_comp": eff_sib,
             "enable_quad_perm": eff_qperm,
             "cuda_fused": cuda_fused_ops.cuda_fused_info(),
-            "why3_theorems_valid": WHY3_V12_THEOREMS_VALID,
-            "why3_audit_valid": WHY3_V12_AUDIT_VALID,
-            "why3_valid_vcs": WHY3_V12_TOTAL_VALID,
-            "why3_axioms": WHY3_V12_AXIOMS,
+            "why3_theorems_valid": WHY3_THEOREMS_VALID,
+            "why3_audit_valid": WHY3_AUDIT_VALID,
+            "why3_valid_vcs": WHY3_TOTAL_VALID,
+            "why3_axioms": WHY3_AXIOMS,
             "strict_ieee754_no_fast_math": True,
             "zero_external_corpus": bool(calib_mode == "fair_intrinsic"),
         }
@@ -643,7 +643,7 @@ def run_pipeline_v12(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="VerifOpt V12 Grand Synthesis Capstone Pipeline")
+    p = argparse.ArgumentParser(description="VerifOpt Grand Synthesis Capstone Pipeline")
     p.add_argument("--src", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--level", default="2", help="Degradation level 0..4 or lossless/accuracy/speedbal/turbo/ultra")
@@ -672,7 +672,7 @@ def main() -> None:
     p.add_argument("--json-out", default=None)
     args = p.parse_args()
     try:
-        run_pipeline_v12(
+        run_pipeline(
             src_path=args.src,
             out_path=args.out,
             level=args.level,

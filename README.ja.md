@@ -22,7 +22,7 @@ VerifOpt は **テンソル構造や計算グラフを一切変更せず** に�
   - **既量子化 LLM への後掛け（Composable）**: 自動で `--preserve-codes` `Q8_K` デノイズを適用し、**重みコード変更 `0` 個・容量増 `0%`** のまま精度を改善。
   - **3DGS（`.ply`）**: GPU クォータニオン二重被覆正準化（$R(-q)=R(q)$）＋ 3D Morton（Z-order）空間整列により、**レンダリング PSNR $\infty$ dB** のまま **空間近傍ステップ距離を `-97.7%` 削減**。
 - **標準量子化・既存最適化を上回る精度と推論速度（`Levels 1–4`）**:
-  - 標準 Q4 や Unsloth 基準に対し、**4-Domain OOD KLD を `-49%〜-63%` 削減**、**WT2 KLD を `-60%〜-67%` 削減** しつつ、**無改造 `llama.cpp` でプリフィル最大 `+18.4%`・デコード最大 `+6.7%` 高速化**。
+  - 標準 Q4 や 他社基準に対し、**4-Domain OOD KLD を `-49%〜-63%` 削減**、**WT2 KLD を `-60%〜-67%` 削減** しつつ、**無改造 `llama.cpp` でプリフィル最大 `+18.4%`・デコード最大 `+6.7%` 高速化**。
   - **KV キャッシュ量子化耐性**: `Q8_0` KV（KV VRAM `-46.9%`）での KLD 変動は `+0.00004〜+0.00037` と実質ゼロ劣化。さらに **`Q4_0` KV（KV VRAM `-71.9%`）使用時でも、基準モデルの `F16` KV より `-40%` 以上低い KLD** を維持。
 - **モダリティ非依存の汎用カーネル設計**:
   - 同一の厳格 IEEE-754 CUDA 12.8 プリミティブ（CPU/Linux 向けビット等価 PyTorch フォールバック付き）で、**LLM**（`GGUF`, 単体/分割 `Safetensors`, `MLX`, `PyTorch`, `NPZ`）、**Diffusion 画像生成**（`MOSS-Image`, `FLUX`, `SD3`, `SD-Turbo`, DiT/UNet）、**拡散言語モデル**（`basil_duodit` 等のループ型 AdaLN、LLaDA、Dream）、**3DGS**（`.ply` / `.vgs`）を統一処理。
@@ -220,7 +220,7 @@ docker run --rm -v "$(pwd)/why3:/work" verifopt-why3:latest prove -P z3 -a split
 - **3DGS・併合フォーマット・評価対象モデル**
   - B. Kerbl et al., *3D Gaussian Splatting for Real-Time Radiance Field Rendering* (SIGGRAPH 2023).
   - Niantic Spatial, *SPZ v4 Compressed 3D Gaussian Splat Format* (`nianticlabs/spz`).
-  - 評価対象モデル群: Liquid AI (`LFM2` / `LFM3`), Unsloth (`Q4_K_M`), OpenMOSS (`MOSS-Image`), Rhine AI (`basil-1b`), Stability AI (`SD-Turbo`).
+  - 評価対象モデル群: `LFM2` / `LFM3`, `Q4_K_M`, `MOSS-Image`, `basil-1b`, and `SD-Turbo`.
 
 ---
 

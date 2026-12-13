@@ -1,9 +1,9 @@
 """
-VerifOpt V3 — Exact Unified GPU GGML Codec (Dequantizer & Simulator).
+VerifOpt — Exact Unified GPU GGML Codec (Dequantizer & Simulator).
 
 Single source of truth shared by:
   - WeightStore (GGUF quantized tensor read/dequantization)
-  - VerifOpt V3 gauge optimizer (exact super-block loss + Q8_K activation penalty)
+  - VerifOpt gauge optimizer (exact super-block loss + Q8_K activation penalty)
   - 2D Heap-MCKP planner (exact rate-distortion error evaluation, fixes B12)
 
 Covers: F32, F16, BF16, Q4_0, Q8_0, MXFP4, IQ4_NL, IQ4_XS, Q4_K, Q5_K, Q6_K, Q3_K, IQ3_S, IQ3_XXS.
@@ -456,7 +456,7 @@ def _sim_iq3_s_chunk(w: torch.Tensor, imp: torch.Tensor) -> torch.Tensor:
     aw = ws.abs()
     # Initial sub-block scale estimate from max abs / 15
     s_sb = aw.amax(dim=(-1, -2)) / 15.0  # (out, n_sb, 8)
-    # 1st pass: nearest 4D grid point (V11 shared-memory CUDA kernel eliminates 8GB dots temp!)
+    # 1st pass: nearest 4D grid point ( shared-memory CUDA kernel eliminates 8GB dots temp!)
     flat_aw = aw.reshape(-1, 4)
     flat_s = s_sb.unsqueeze(-1).expand(out_dim, n_sb, 8, 8).reshape(-1, 1).clamp(min=1e-30)
     from cuda_fused_ops import cuda_fused_available, fused_iq3_4d_argmax
@@ -538,7 +538,7 @@ def _sim_iq3_xxs_chunk(w: torch.Tensor, imp: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def _sim_32elem_chunk(w: torch.Tensor, imp: torch.Tensor, qtype: str) -> torch.Tensor:
-    """Exact 32-element block simulators for Q4_0, Q8_0, MXFP4, IQ4_NL (V11 fused CUDA 27x-50x faster!)."""
+    """Exact 32-element block simulators for Q4_0, Q8_0, MXFP4, IQ4_NL ( fused CUDA 27x-50x faster!)."""
     from cuda_fused_ops import cuda_fused_available, fused_32elem_multiclip
     if qtype in ("q8_0", "q4_0", "mxfp4", "iq4_nl") and cuda_fused_available(w.device):
         lv = lm = lc = None
@@ -760,10 +760,10 @@ def q4k_fast_per_sb_mse(w: torch.Tensor, imp: torch.Tensor, include_q8k: bool = 
 
 
 # ---------------------------------------------------------------------------
-# V4 Direct GPU-Native Bit-Exact GGML Packers & Alternating Super-Block Polish
+#  Direct GPU-Native Bit-Exact GGML Packers & Alternating Super-Block Polish
 # Eliminates CPU `llama-quantize.exe` completely!
 # ---------------------------------------------------------------------------
-V4_PACKABLE_QTYPES = ("q4_0", "q8_0", "mxfp4", "iq4_nl", "q4_K", "q5_K", "q6_K", "iq4_xs", "iq3_s", "iq3_xxs")
+PACKABLE_QTYPES = ("q4_0", "q8_0", "mxfp4", "iq4_nl", "q4_K", "q5_K", "q6_K", "iq4_xs", "iq3_s", "iq3_xxs")
 
 _MXFP4_SORTED_VALS = (-12.0, -8.0, -6.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0)
 _MXFP4_SORTED_CODES = (15, 14, 13, 12, 11, 10, 9, 0, 1, 2, 3, 4, 5, 6, 7)
@@ -1736,7 +1736,7 @@ def quantize_col_locked(w_col: torch.Tensor, grid: dict[str, Any], j: int) -> to
 
 
 # ---------------------------------------------------------------------------
-# V6 Full-H_SS Coupled Alternating Discrete Super-Block Coordinate Descent
+#  Full-H_SS Coupled Alternating Discrete Super-Block Coordinate Descent
 # Strictly non-increasing in per-row full-Hessian quadratic loss:
 #     L_r(W_hat) = (W_hat[r] - W_pre[r]) H_SS (W_hat[r] - W_pre[r])^T
 # Guarantees 0.0e+00 round-trip parity vs gguf.quants.dequantize!
@@ -1851,7 +1851,7 @@ def _cd_codes_tiled_scalar(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Zero-sync GPU 1-sweep Full-H_SS coupled discrete code coordinate descent!
-    V11 dispatches to bit-exact fused CUDA kernel `verifopt_fused_sb_cd4_256` (167x-226x faster!)
+     dispatches to bit-exact fused CUDA kernel `verifopt_fused_sb_cd4_256` (167x-226x faster!)
     with automatic clean fallback to vectorized PyTorch on non-CUDA / non-DLL hosts.
     """
     O, B = w_hat.shape
@@ -1972,7 +1972,7 @@ def polish_sb_full_h_gpu(
     loss0: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    V6/V11 GPU Full-H_SS Coupled Alternating Discrete Super-Block Coordinate Descent!
+     GPU Full-H_SS Coupled Alternating Discrete Super-Block Coordinate Descent!
     Uses Why3-proved 6-scalar/3-scalar Gram sufficient-statistics refit + fused CUDA CD4 & subscale CD!
     Strictly enforces per-row loss_after <= loss_before and 0.0 round-trip match vs `dequantize_gpu`!
     Returns (polished_blk, w_hat_disk_fp32).

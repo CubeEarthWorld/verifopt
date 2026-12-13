@@ -1,14 +1,14 @@
 """
-VerifOpt V3 — Universal Format-Agnostic Streaming Exact Gauge Optimizer (`verif_opt_v3.py`).
+VerifOpt — Universal Format-Agnostic Streaming Exact Gauge Optimizer (`verif_opt.py`).
 
-Synthesizes all V3 math, verification, and systems breakthroughs:
+Synthesizes all  math, verification, and systems breakthroughs:
   - Parametric IEEE-754 bounds (`BF16 [1,254]`, `F16 [1,30]`, `F32 [1,254]`) via branchless `torch.where` (<0.1s!)
   - Checks ALL participants (`w1`, `w3`, `w2`, `norm_w`, `w_conv`, biases) — fixes B6, B8, B9
   - Per-`k`-bucket exact Tier-1 bounds + binary `.vcert` witness + Zero-TCB Rust `--mode disk-exact` — fixes B3-B5, B10, B20
   - `Q8_K` non-inflation lower bound `k_lo_q8k` + raised `cap_hi=+6` (64x) on row-invariant `ffn_down` / `shortconv.out_proj`
   - Row-profile 2-level super-block column clustering BEFORE true incremental 1/8th-slice CD (with `active_mask` pinned, fixes B15)
   - Sandwich-safe Attention (V, O) Walsh-Hadamard H_d in `quant_prep` mode (auto-disabled in `bf16_lossless_po2` & per-element gate)
-  - Universal `WeightStore` + `arch_graph` (GGUF, Safetensors sharded, MLX affine, PyTorch, NPZ, Gemma 1+w, biases, fused, 3D MoE)
+  - Universal `WeightStore` + `arch_graph` (GGUF, Safetensors sharded, MLX affine, PyTorch, NPZ, offset 1+w, biases, fused, 3D MoE)
   - Analytical `imatrix` propagation (<20 ms) -> `dst_imatrix.gguf` (fixes B1 & B2!)
   - Single-pass streaming writer (zero pre-copy, 256B execution-order GGUF layout in BF16 mode) + optional hot-VRAM MCKP hook!
 """
@@ -30,7 +30,7 @@ from ggml_codec import q4k_fast_per_sb_mse
 from weight_store import (
     GGUFWeightStore,
     TensorSpec,
-    load_imatrix_v3,
+    load_imatrix,
     open_weight_store,
     transform_imatrix_gguf,
 )
@@ -233,7 +233,7 @@ def measure_q8k_ratio(imp: torch.Tensor, k_vec: torch.Tensor, act_block: int = 2
 
 
 @torch.no_grad()
-def safe_dual_po2_interval_v3(
+def safe_dual_po2_interval(
     mul_lo: torch.Tensor,
     mul_hi: torch.Tensor,
     mul_emax: int,
@@ -245,7 +245,7 @@ def safe_dual_po2_interval_v3(
     cap_hi: int = 4,
     active_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact tensor reflection of why3/code_audit.mlw::safe_dual_po2_interval_v3 (guarantees k_lo <= 0 <= k_hi)."""
+    """Exact tensor reflection of why3/code_audit.mlw::safe_dual_po2_interval (guarantees k_lo <= 0 <= k_hi)."""
     lo = torch.maximum(1 - mul_lo, torch.full_like(mul_lo, cap_lo))
     hi = torch.minimum(mul_emax - mul_hi, torch.full_like(mul_hi, cap_hi))
     if div_lo is not None and div_hi is not None:
@@ -460,7 +460,7 @@ def _eval_joint_mse_gpu(weights: list[torch.Tensor], imp: torch.Tensor, include_
 
 
 @torch.no_grad()
-def search_po2_v3(
+def search_po2(
     weights: list[torch.Tensor],
     imp: torch.Tensor,
     k_lo: torch.Tensor,
@@ -522,7 +522,7 @@ def make_walsh_hadamard(n: int, device: str | torch.device = "cuda") -> torch.Te
 
 
 # ---------------------------------------------------------------------------
-# 3. Fast Zero-Copy Forward Equivalence Oracles (Gemma 1+w, Biases, QK-Norm, Gate)
+# 3. Fast Zero-Copy Forward Equivalence Oracles (offset 1+w, Biases, QK-Norm, Gate)
 # ---------------------------------------------------------------------------
 @torch.no_grad()
 def _rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float, offset: float = 0.0) -> torch.Tensor:
@@ -531,7 +531,7 @@ def _rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float, offset: float = 0.0) 
 
 
 @torch.no_grad()
-def verify_swiglu_equiv_v3(
+def verify_swiglu_equiv(
     n0, w10, w30, w20, n1, w11, w31, w21,
     b10=None, b30=None, b20=None, b11=None, b31=None, b21=None,
     eps: float = 1e-5, norm_offset: float = 0.0,
@@ -547,7 +547,7 @@ def verify_swiglu_equiv_v3(
 
 
 @torch.no_grad()
-def verify_shortconv_equiv_v3(
+def verify_shortconv_equiv(
     n0, wi0, wc0, wo0, n1, wi1, wc1, wo1,
     bi0=None, bc0=None, bo0=None, bi1=None, bc1=None, bo1=None,
     eps: float = 1e-5, norm_offset: float = 0.0,
@@ -566,7 +566,7 @@ def verify_shortconv_equiv_v3(
 
 
 @torch.no_grad()
-def verify_attn_equiv_v3(
+def verify_attn_equiv(
     n0, q0, k0, v0, o0, g0, n1, q1, k1, v1, o1, g1,
     nq: int, nkv: int, hd: int,
     qn=None, kn=None, gate_mode: str = "none",
@@ -611,13 +611,13 @@ def _cast_to_spec_dtype(w: torch.Tensor, sp: TensorSpec) -> torch.Tensor:
     return w.float()
 
 
-def optimize_model_v3(
+def optimize_model(
     src_path: str | Path,
     dst_path: str | Path | None,
     imatrix_path: str | Path | None = None,
     dst_imatrix_path: str | Path | None = None,
     mode: str = "bf16_lossless_po2",
-    cert_stem: str = "verifopt_v3_certs",
+    cert_stem: str = "verifopt_certs",
     verify_backend: str = "fast",
     verify_disk: bool = True,
     optimize_layout: bool = True,
@@ -630,7 +630,7 @@ def optimize_model_v3(
     json_out: str | Path | None = None,
 ) -> dict[str, Any]:
     """
-    Universal V3 Exact Gauge Optimizer supporting GGUF, Safetensors (single/sharded), MLX, PyTorch, NPZ, Keras!
+    Universal  Exact Gauge Optimizer supporting GGUF, Safetensors (single/sharded), MLX, PyTorch, NPZ, Keras!
       - `mode="bf16_lossless_po2"`: 0-bit mantissa degradation, bit-exact Po2 + bijective clustering, disk-exact Rust check!
       - `mode="quant_prep"`: adds sandwich-safe Attention (V, O) Walsh-Hadamard H_d + relaxed Q8_K-safe scaling for quantization!
     """
@@ -649,13 +649,13 @@ def optimize_model_v3(
         topo = graph.topology
         if graph.n_units == 0 and not allow_noop:
             raise RuntimeError(
-                f"[VerifOpt V3 FAIL-CLOSED] 0 optimizable units detected in {src_path} (arch={topo.arch}, norm={topo.norm_kind}). "
+                f"[VerifOpt FAIL-CLOSED] 0 optimizable units detected in {src_path} (arch={topo.arch}, norm={topo.norm_kind}). "
                 "Refusing silent no-op certification!"
             )
 
-        imap = load_imatrix_v3(imatrix_path, device=device) if imatrix_path else {}
+        imap = load_imatrix(imatrix_path, device=device) if imatrix_path else {}
         print(
-            f"[VerifOpt V3] fmt={store.format_name} arch={topo.arch} layers={topo.n_layers} "
+            f"[VerifOpt] fmt={store.format_name} arch={topo.arch} layers={topo.n_layers} "
             f"topo={topo.residual_topology} norm={topo.norm_kind}(off={topo.norm_offset}) "
             f"tied={topo.tied_embeddings} units={graph.n_units} mode={mode} dev={device}"
         )
@@ -712,7 +712,7 @@ def optimize_model_v3(
         def norm_po2_bounds(nw_nat: torch.Tensor, nw_sp: TensorSpec, norm_offset: float) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
             # If norm_w is stored in BF16/F16/F32 with standard RMSNorm, include it as div participant (fixes B9!)
             if norm_offset != 0.0:
-                return None, None, 254  # Gemma 1+w is F32 affine; checked for finite/ULP
+                return None, None, 254  # offset 1+w is F32 affine; checked for finite/ULP
             if nw_sp.is_float_unquantized:
                 st = float_exp_stats_branchless(nw_nat, nw_sp.dtype, axis=0)
                 return st["axis_min"], st["axis_max"], st["exp_max"]
@@ -772,8 +772,8 @@ def optimize_model_v3(
                     mul_em = min(b["exp_max"] for b in bnds)
                     d_lo, d_hi, d_em = norm_po2_bounds(fn_nat, fn_sp, u.norm_offset)
                     k_q8k = compute_q8k_safe_k_lo(imp_in, tau=q8k_tau)
-                    k_lo, k_hi = safe_dual_po2_interval_v3(mul_lo, mul_hi, mul_em, d_lo, d_hi, d_em, k_q8k, cap_lo=-3, cap_hi=3)
-                    s_fn, k_fn, l0, l1 = search_po2_v3(sibs_2d, imp_in, k_lo, k_hi, use_cd=False)
+                    k_lo, k_hi = safe_dual_po2_interval(mul_lo, mul_hi, mul_em, d_lo, d_hi, d_em, k_q8k, cap_lo=-3, cap_hi=3)
+                    s_fn, k_fn, l0, l1 = search_po2(sibs_2d, imp_in, k_lo, k_hi, use_cd=False)
                     layer_q8k = max(layer_q8k, measure_q8k_ratio(imp_in, k_fn))
                     fn_n = transform_norm(fn_o, s_fn, u.norm_offset)
                     g_n = g_o * s_fn[None, None, :]
@@ -791,13 +791,13 @@ def optimize_model_v3(
                         # Account for k_fn already applied to u_n[e]
                         u_lo_adj = (u_st["axis_min"] + k_fn.min()).clamp(min=1)
                         u_hi_adj = (u_st["axis_max"] + k_fn.max()).clamp(max=u_st["exp_max"])
-                        kl_e, kh_e = safe_dual_po2_interval_v3(d_st["axis_min"], d_st["axis_max"], d_st["exp_max"], u_lo_adj, u_hi_adj, u_st["exp_max"], k_q8_e, cap_lo=-3, cap_hi=4)
-                        s_e, _, sl0, sl1 = search_po2_v3([d_o[e]], ie, kl_e, kh_e, use_cd=False)
+                        kl_e, kh_e = safe_dual_po2_interval(d_st["axis_min"], d_st["axis_max"], d_st["exp_max"], u_lo_adj, u_hi_adj, u_st["exp_max"], k_q8_e, cap_lo=-3, cap_hi=4)
+                        s_e, _, sl0, sl1 = search_po2([d_o[e]], ie, kl_e, kh_e, use_cd=False)
                         u_n[e] = u_n[e] / s_e[:, None]
                         d_n[e] = d_o[e] * s_e[None, :]
                         lb += sl0; la += sl1
                     # Verify forward equiv on expert 0
-                    fwd_errs.append(verify_swiglu_equiv_v3(
+                    fwd_errs.append(verify_swiglu_equiv(
                         fn_o, g_o[0], u_o[0], d_o[0], fn_n,
                         _cast_to_spec_dtype(g_n[0], g_sp).float(), _cast_to_spec_dtype(u_n[0], u_sp).float(), _cast_to_spec_dtype(d_n[0], d_sp).float(),
                         eps=topo.rms_eps, norm_offset=u.norm_offset,
@@ -847,8 +847,8 @@ def optimize_model_v3(
                     mul_hi = torch.full((w1_o.shape[1],), 190, device=device, dtype=torch.int32)
                     mul_em = 254
                 d_lo, d_hi, d_em = norm_po2_bounds(fn_nat, fn_sp, u.norm_offset)
-                kl_fn, kh_fn = safe_dual_po2_interval_v3(mul_lo, mul_hi, mul_em, d_lo, d_hi, d_em, k_q8k_fn, cap_lo=-3, cap_hi=3)
-                s_fn, k_fn, nl0, nl1 = search_po2_v3([w1_o, w3_o], imp_in, kl_fn, kh_fn, use_cd=True, cd_sweeps=1)
+                kl_fn, kh_fn = safe_dual_po2_interval(mul_lo, mul_hi, mul_em, d_lo, d_hi, d_em, k_q8k_fn, cap_lo=-3, cap_hi=3)
+                s_fn, k_fn, nl0, nl1 = search_po2([w1_o, w3_o], imp_in, kl_fn, kh_fn, use_cd=True, cd_sweeps=1)
                 layer_q8k = max(layer_q8k, measure_q8k_ratio(imp_in, k_fn))
                 fn_n = transform_norm(fn_o, s_fn, u.norm_offset)
                 w1_s, w3_s = w1_o * s_fn[None, :], w3_o * s_fn[None, :]
@@ -869,14 +869,14 @@ def optimize_model_v3(
                     w3_lo, w3_hi = w2_lo, w2_hi
                 # Also intersect bias b3_o shift interval independently (b3 may be F32 while w3 is F16!)
                 k_q8k_dn = compute_q8k_safe_k_lo(imp_dn, tau=q8k_tau)
-                kl_sw, kh_sw = safe_dual_po2_interval_v3(w2_lo, w2_hi, w2_em, w3_lo, w3_hi, w3_em, k_q8k_dn, cap_lo=-3, cap_hi=6)
+                kl_sw, kh_sw = safe_dual_po2_interval(w2_lo, w2_hi, w2_em, w3_lo, w3_hi, w3_em, k_q8k_dn, cap_lo=-3, cap_hi=6)
                 if b3_o is not None and u.up_bias and specs[u.up_bias].is_float_unquantized:
                     b3b_st = float_exp_stats_branchless(store.read_tensor_native(u.up_bias, device=device), specs[u.up_bias].dtype, axis=0)
                     kl_sw = torch.maximum(kl_sw, b3b_st["axis_max"] - b3b_st["exp_max"])
                     kh_sw = torch.minimum(kh_sw, b3b_st["axis_min"] - 1)
 
                 # Candidate 1: identity column order + Po2 Grid + CD
-                s_sw_id, k_sw_id, sw0, sw1_id = search_po2_v3([w2_o], imp_dn, kl_sw, kh_sw, use_cd=True, cd_sweeps=2)
+                s_sw_id, k_sw_id, sw0, sw1_id = search_po2([w2_o], imp_dn, kl_sw, kh_sw, use_cd=True, cd_sweeps=2)
                 perm = torch.arange(w2_o.shape[1], device=device)
                 best_k_sw, best_s_sw, sw1 = k_sw_id, s_sw_id, sw1_id
 
@@ -887,13 +887,13 @@ def optimize_model_v3(
                     imp_p = imp_dn[p_cand]
                     # Recompute Q8_K lower bound in the NEW permuted 256-elem block partition!
                     k_q8k_p = compute_q8k_safe_k_lo(imp_p, tau=q8k_tau)
-                    kl_p, kh_p = safe_dual_po2_interval_v3(
+                    kl_p, kh_p = safe_dual_po2_interval(
                         w2_lo[p_cand], w2_hi[p_cand], w2_em, w3_lo[p_cand], w3_hi[p_cand], w3_em, k_q8k_p, cap_lo=-3, cap_hi=6
                     )
                     if b3_o is not None and u.up_bias and specs[u.up_bias].is_float_unquantized:
                         kl_p = torch.maximum(kl_p, b3b_st["axis_max"][p_cand] - b3b_st["exp_max"])
                         kh_p = torch.minimum(kh_p, b3b_st["axis_min"][p_cand] - 1)
-                    s_p, k_p, _, sw1_p = search_po2_v3([w2_p], imp_p, kl_p, kh_p, use_cd=True, cd_sweeps=2)
+                    s_p, k_p, _, sw1_p = search_po2([w2_p], imp_p, kl_p, kh_p, use_cd=True, cd_sweeps=2)
                     if sw1_p < sw1 * 0.9995:
                         perm = p_cand
                         # Store k_sw in original (pre-perm) coordinates for clean indexing, or post-perm!
@@ -923,7 +923,7 @@ def optimize_model_v3(
                 w1_n_nat = _cast_to_spec_dtype(w1_n, w1_sp) if w1_sp.is_float_unquantized else w1_n
                 w3_n_nat = _cast_to_spec_dtype(w3_n, w3_sp) if w3_sp.is_float_unquantized else w3_n
                 w2_n_nat = _cast_to_spec_dtype(w2_n, w2_sp) if w2_sp.is_float_unquantized else w2_n
-                fwd_errs.append(verify_swiglu_equiv_v3(
+                fwd_errs.append(verify_swiglu_equiv(
                     fn_o, w1_o, w3_o, w2_o,
                     fn_n_nat.float(), w1_n_nat.float(), w3_n_nat.float(), w2_n_nat.float(),
                     b1_o, b3_o, b2_o, b1_n, b3_n, b2_n,
@@ -1086,13 +1086,13 @@ def optimize_model_v3(
                 # B1: Norm-Linear (an <-> in_proj)
                 k_q8k_an = compute_q8k_safe_k_lo(imp_i, tau=q8k_tau)
                 d_lo, d_hi, d_em = norm_po2_bounds(an_nat, an_sp, u.norm_offset)
-                kl_an, kh_an = safe_dual_po2_interval_v3(
+                kl_an, kh_an = safe_dual_po2_interval(
                     bi["axis_min"] if bi else torch.full((wi_o.shape[1],), 64, device=device, dtype=torch.int32),
                     bi["axis_max"] if bi else torch.full((wi_o.shape[1],), 190, device=device, dtype=torch.int32),
                     bi["exp_max"] if bi else 254,
                     d_lo, d_hi, d_em, k_q8k_an, cap_lo=-3, cap_hi=3,
                 )
-                s_an, k_an, nl0, nl1 = search_po2_v3([wi_o], imp_i, kl_an, kh_an, use_cd=True, cd_sweeps=1)
+                s_an, k_an, nl0, nl1 = search_po2([wi_o], imp_i, kl_an, kh_an, use_cd=True, cd_sweeps=1)
                 layer_q8k = max(layer_q8k, measure_q8k_ratio(imp_i, k_an))
                 an_n = transform_norm(an_o, s_an, u.norm_offset)
                 wi_s = wi_o * s_an[None, :]
@@ -1105,20 +1105,20 @@ def optimize_model_v3(
                 wc_lo = bc_st["axis_min"] if bc_st else None
                 wc_hi = bc_st["axis_max"] if bc_st else None
                 wc_em = bc_st["exp_max"] if bc_st else 254
-                kl_sc, kh_sc = safe_dual_po2_interval_v3(
+                kl_sc, kh_sc = safe_dual_po2_interval(
                     bo["axis_min"] if bo else torch.full((wo_o.shape[1],), 64, device=device, dtype=torch.int32),
                     bo["axis_max"] if bo else torch.full((wo_o.shape[1],), 190, device=device, dtype=torch.int32),
                     bo["exp_max"] if bo else 254,
                     wc_lo, wc_hi, wc_em, k_q8k_sc, cap_lo=-3, cap_hi=6, active_mask=active,
                 )
-                s_sc_id, k_sc_id, sc0, sc1_id = search_po2_v3([wo_o], imp_o, kl_sc, kh_sc, betas=(0.0, 0.15, 0.30), use_cd=True, cd_sweeps=2)
+                s_sc_id, k_sc_id, sc0, sc1_id = search_po2([wo_o], imp_o, kl_sc, kh_sc, betas=(0.0, 0.15, 0.30), use_cd=True, cd_sweeps=2)
                 perm = torch.arange(wo_o.shape[1], device=device)
                 best_k_sc, best_s_sc, sc1 = k_sc_id, s_sc_id, sc1_id
 
                 if allow_perm and wo_o.shape[1] % 256 == 0:
                     p_cand = row_profile_superblock_cluster(wo_o, imp_o, seed=100 + lid)
                     k_q8k_p = compute_q8k_safe_k_lo(imp_o[p_cand], tau=q8k_tau)
-                    kl_p, kh_p = safe_dual_po2_interval_v3(
+                    kl_p, kh_p = safe_dual_po2_interval(
                         bo["axis_min"][p_cand] if bo else torch.full((wo_o.shape[1],), 64, device=device, dtype=torch.int32),
                         bo["axis_max"][p_cand] if bo else torch.full((wo_o.shape[1],), 190, device=device, dtype=torch.int32),
                         bo["exp_max"] if bo else 254,
@@ -1126,7 +1126,7 @@ def optimize_model_v3(
                         wc_hi[p_cand] if wc_hi is not None else None,
                         wc_em, k_q8k_p, cap_lo=-3, cap_hi=6, active_mask=active[p_cand],
                     )
-                    s_p, k_p, _, sc1_p = search_po2_v3([wo_o[:, p_cand]], imp_o[p_cand], kl_p, kh_p, betas=(0.0, 0.15, 0.30), use_cd=True, cd_sweeps=2)
+                    s_p, k_p, _, sc1_p = search_po2([wo_o[:, p_cand]], imp_o[p_cand], kl_p, kh_p, betas=(0.0, 0.15, 0.30), use_cd=True, cd_sweeps=2)
                     if sc1_p < sc1 * 0.9995:
                         perm = p_cand
                         best_k_sc = torch.empty_like(k_p)
@@ -1154,7 +1154,7 @@ def optimize_model_v3(
                 wi_n_nat = _cast_to_spec_dtype(wi_n, wi_sp) if wi_sp.is_float_unquantized else wi_n
                 wc_n_nat = _cast_to_spec_dtype(wc_n, wc_sp) if wc_sp.is_float_unquantized else wc_n
                 wo_n_nat = _cast_to_spec_dtype(wo_n, wo_sp) if wo_sp.is_float_unquantized else wo_n
-                fwd_errs.append(verify_shortconv_equiv_v3(
+                fwd_errs.append(verify_shortconv_equiv(
                     an_o, wi_o, wc_o, wo_o, an_n_nat.float(), wi_n_nat.float(), wc_n_nat.float(), wo_n_nat.float(),
                     bi_o, bc_o, bo_o, bi_n, bc_n, bo_n, eps=topo.rms_eps, norm_offset=u.norm_offset,
                 ))
@@ -1281,8 +1281,8 @@ def optimize_model_v3(
                     mul_hi = torch.full((wq_o.shape[1],), 190, device=device, dtype=torch.int32)
                     mul_em = 254
                 d_lo, d_hi, d_em = norm_po2_bounds(an_nat, an_sp, u.norm_offset)
-                kl_an, kh_an = safe_dual_po2_interval_v3(mul_lo, mul_hi, mul_em, d_lo, d_hi, d_em, k_q8k_an, cap_lo=-3, cap_hi=3)
-                s_an, k_an, nl0, nl1 = search_po2_v3(sibs, imp_q, kl_an, kh_an, use_cd=True, cd_sweeps=1)
+                kl_an, kh_an = safe_dual_po2_interval(mul_lo, mul_hi, mul_em, d_lo, d_hi, d_em, k_q8k_an, cap_lo=-3, cap_hi=3)
+                s_an, k_an, nl0, nl1 = search_po2(sibs, imp_q, kl_an, kh_an, use_cd=True, cd_sweeps=1)
                 layer_q8k = max(layer_q8k, measure_q8k_ratio(imp_q, k_an))
                 an_n = transform_norm(an_o, s_an, u.norm_offset)
                 wq_n = wq_o * s_an[None, :]
@@ -1324,7 +1324,7 @@ def optimize_model_v3(
                     wo_lo_kv = (bo_st["axis_min"] if bo_st else torch.full((nq_h * hd,), 64, device=device, dtype=torch.int32)).reshape(nkv_h, grp, hd).amin(dim=1).reshape(-1)
                     wo_hi_kv = (bo_st["axis_max"] if bo_st else torch.full((nq_h * hd,), 190, device=device, dtype=torch.int32)).reshape(nkv_h, grp, hd).amax(dim=1).reshape(-1)
                     k_q8k_vo = compute_q8k_safe_k_lo(imp_o, tau=q8k_tau).reshape(nkv_h, grp, hd).amax(dim=1).reshape(-1)
-                    kl_vo, kh_vo = safe_dual_po2_interval_v3(
+                    kl_vo, kh_vo = safe_dual_po2_interval(
                         wo_lo_kv, wo_hi_kv, bo_st["exp_max"] if bo_st else 254,
                         wv_r_st["axis_min"] if wv_r_st else None,
                         wv_r_st["axis_max"] if wv_r_st else None,
@@ -1371,7 +1371,7 @@ def optimize_model_v3(
                 wo_n_nat = _cast_to_spec_dtype(wo_n, wo_sp) if wo_sp.is_float_unquantized else wo_n
                 wg_n_nat = (_cast_to_spec_dtype(wg_n, wg_sp) if wg_sp.is_float_unquantized else wg_n) if (wg_n is not None and wg_sp is not None) else None
 
-                fwd_errs.append(verify_attn_equiv_v3(
+                fwd_errs.append(verify_attn_equiv(
                     an_o, wq_o, wk_o, wv_o, wo_o, wg_o,
                     an_n_nat.float(), wq_n_nat.float(), wk_n_nat.float(), wv_n_nat.float(), wo_n_nat.float(),
                     wg_n_nat.float() if wg_n_nat is not None else None,
@@ -1564,7 +1564,7 @@ def optimize_model_v3(
     )
     red_pct = (tot_after - tot_before) / (tot_before + 1e-12) * 100.0
     print(
-        f"[VerifOpt V3] DONE in {elapsed_s:.2f}s (write {write_s:.2f}s, imat {imat_s*1000:.0f}ms, ver {ver_ms:.0f}ms) | "
+        f"[VerifOpt] DONE in {elapsed_s:.2f}s (write {write_s:.2f}s, imat {imat_s*1000:.0f}ms, ver {ver_ms:.0f}ms) | "
         f"VRAM {vram_mb:.0f} MB | MSE {tot_before:.2f}->{tot_after:.2f} ({red_pct:+.2f}%) | "
         f"perm={perm_accepted_cnt} vo_had={vo_had_accepted_cnt} | max_q8k={max_q8k_ratio:.4f} | "
         f"fwd_err={max_fwd_err:.2e} | tier1={ver_res['all_valid']} disk_exact={disk_ver['global_ok'] if disk_ver else 'N/A'}"
@@ -1604,13 +1604,13 @@ def optimize_model_v3(
 
 
 def main():
-    p = argparse.ArgumentParser(description="VerifOpt V3 Universal Streaming Exact Gauge Optimizer")
+    p = argparse.ArgumentParser(description="VerifOpt Universal Streaming Exact Gauge Optimizer")
     p.add_argument("--src", required=True)
     p.add_argument("--dst", required=True)
     p.add_argument("--imatrix", default=None)
     p.add_argument("--dst-imatrix", default=None)
     p.add_argument("--mode", choices=["bf16_lossless_po2", "quant_prep"], default="bf16_lossless_po2")
-    p.add_argument("--cert-stem", default="verifopt_v3_certs")
+    p.add_argument("--cert-stem", default="verifopt_certs")
     p.add_argument("--verify-backend", choices=["fast", "rust_reflection", "native_z3"], default="fast")
     p.add_argument("--no-disk-verify", action="store_true")
     p.add_argument("--no-layout-opt", action="store_true")
@@ -1621,7 +1621,7 @@ def main():
     p.add_argument("--json-out", default=None)
     args = p.parse_args()
     allow_perm_arg = False if args.no_perm else (True if args.allow_perm else None)
-    res = optimize_model_v3(
+    res = optimize_model(
         args.src, args.dst, args.imatrix, args.dst_imatrix,
         mode=args.mode, cert_stem=args.cert_stem, verify_backend=args.verify_backend,
         verify_disk=not args.no_disk_verify, optimize_layout=not args.no_layout_opt,

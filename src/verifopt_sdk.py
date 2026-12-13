@@ -48,14 +48,14 @@ from gaussian_splat_opt import (
 )
 from ggml_codec import GGML_SPECS
 from mckp_planner import write_tensor_type_file
-from verif_pipeline_v12 import (
+from verif_pipeline import (
     REPO_ROOT,
-    V12_DEFAULT_ENABLE_QUAD_PERM,
-    V12_DEFAULT_ENABLE_SIBLING_COMP,
-    V12_LEVELS as _PIPELINE_LEVELS,
+    DEFAULT_ENABLE_QUAD_PERM,
+    DEFAULT_ENABLE_SIBLING_COMP,
+    LEVELS as _PIPELINE_LEVELS,
     compute_recommended_bpw_by_level,
     resolve_level_id,
-    run_pipeline_v12,
+    run_pipeline,
 )
 from weight_store import (
     GGUFWeightStore,
@@ -139,7 +139,7 @@ VERIFOPT_LEVELS: dict[int, dict[str, Any]] = {
 }
 
 # Backward-compatible internal alias for legacy regression tests
-V12_LEVELS = VERIFOPT_LEVELS
+LEVELS = VERIFOPT_LEVELS
 
 
 def _exe_suffix() -> str:
@@ -249,7 +249,7 @@ def get_system_info() -> dict[str, Any]:
             "label": lv["label"],
             "description": lv["description"],
             "speed_mode": lv["speed_mode"],
-            "use_dual_mckp": lv["use_v10_dual_mckp"],
+            "use_dual_mckp": lv["use_dual_mckp"],
         }
         for lv in VERIFOPT_LEVELS.values()
     ]
@@ -300,8 +300,8 @@ def get_system_info() -> dict[str, Any]:
             "calib_mode": "fair_intrinsic",
             "fair_kappa_max": 2000.0,
             "fair_fisher_floor": 0.15,
-            "enable_sibling_comp": V12_DEFAULT_ENABLE_SIBLING_COMP,
-            "enable_quad_perm": V12_DEFAULT_ENABLE_QUAD_PERM,
+            "enable_sibling_comp": DEFAULT_ENABLE_SIBLING_COMP,
+            "enable_quad_perm": DEFAULT_ENABLE_QUAD_PERM,
             "storage_mode": "auto",
             "alignment": 256,
         },
@@ -798,8 +798,7 @@ def resolve_effective_config(config: OptimizeConfig | dict[str, Any]) -> dict[st
         "storage_mode": cfg_obj.storage_mode,
         "dynamic_quant": cfg_obj.dynamic_quant,
         "speed_mode": cfg_obj.speed_mode or lv_meta["speed_mode"],
-        "use_v10_dual_mckp": bool(lv_meta["use_v10_dual_mckp"]),
-        "use_dual_mckp": bool(lv_meta["use_v10_dual_mckp"]),
+        "use_dual_mckp": bool(lv_meta["use_dual_mckp"]),
         "speed_gain_pct": cfg_obj.speed_gain_pct if cfg_obj.speed_gain_pct is not None else lv_meta["speed_gain_pct"],
         "pp_weight": cfg_obj.pp_weight if cfg_obj.pp_weight is not None else lv_meta["pp_weight"],
         "target_bpw": cfg_obj.target_bpw,
@@ -813,12 +812,12 @@ def resolve_effective_config(config: OptimizeConfig | dict[str, Any]) -> dict[st
             else (lv_meta["global_rot_mode"] == "block_cayley")
         ),
         "enable_sibling_comp": (
-            V12_DEFAULT_ENABLE_SIBLING_COMP
+            DEFAULT_ENABLE_SIBLING_COMP
             if cfg_obj.enable_sibling_comp is None
             else bool(cfg_obj.enable_sibling_comp)
         ),
         "enable_quad_perm": (
-            (V12_DEFAULT_ENABLE_QUAD_PERM if (lv == 4 or (cfg_obj.target_bpw is not None and cfg_obj.target_bpw < 4.30)) else False)
+            (DEFAULT_ENABLE_QUAD_PERM if (lv == 4 or (cfg_obj.target_bpw is not None and cfg_obj.target_bpw < 4.30)) else False)
             if cfg_obj.enable_quad_perm is None
             else bool(cfg_obj.enable_quad_perm)
         ),
@@ -831,7 +830,6 @@ def resolve_effective_config(config: OptimizeConfig | dict[str, Any]) -> dict[st
         "seed": cfg_obj.seed,
     }
     if cfg_obj.target_bpw is not None and cfg_obj.target_bpw >= 6.0 and cfg_obj.speed_gain_pct is None:
-        eff["use_v10_dual_mckp"] = False
         eff["use_dual_mckp"] = False
         if cfg_obj.speed_mode is None:
             eff["speed_mode"] = "balanced"
@@ -937,13 +935,13 @@ def optimize_model(
 
     # Map clean public speed_mode aliases to internal planner keys if supplied
     _speed_alias = {
-        "speed_balanced": "v10_speedbal",
-        "speedbal": "v10_speedbal",
-        "ultra": "v9_ultra",
+        "speed_balanced": "speedbal",
+        "speedbal": "speedbal",
+        "ultra": "ultra",
     }
     eff_speed_mode = _speed_alias.get(cfg_obj.speed_mode, cfg_obj.speed_mode) if cfg_obj.speed_mode else None
 
-    res = run_pipeline_v12(
+    res = run_pipeline(
         src_path=cfg_obj.src_path,
         out_path=cfg_obj.out_path,
         level=lv,
@@ -980,7 +978,7 @@ def optimize_model(
     )
     res["modality"] = "llm"
     res["version"] = f"{PRODUCT_NAME} v{SDK_VERSION} (Level {lv} {VERIFOPT_LEVELS[lv]['name']})"
-    res["certificate"] = {**(res.get("certificate") or res.get("v12_certificate") or {}), **cert_meta}
+    res["certificate"] = {**(res.get("certificate") or res.get("certificate") or {}), **cert_meta}
     return res
 
 
@@ -1015,7 +1013,7 @@ def verify_model(
         for probe in (
             dst_p.with_suffix(".vcert"),
             dst_p.parent / f"{dst_p.stem}_verifopt_l0.vcert",
-            dst_p.parent / f"{dst_p.stem}_v12_l0.vcert",
+            dst_p.parent / f"{dst_p.stem}_l0.vcert",
         ):
             if probe.exists():
                 cand_vcert = probe
@@ -1077,7 +1075,7 @@ __all__ = [
     "STORAGE_MODES",
     "SUPPORTED_FORMATS",
     "SUPPORTED_MODALITIES",
-    "V12_LEVELS",
+    "LEVELS",
     "VERIFOPT_LEVELS",
     "WHY3_AUDIT_VALID",
     "WHY3_AXIOMS",

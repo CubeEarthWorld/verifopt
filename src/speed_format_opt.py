@@ -1,5 +1,5 @@
 """
-VerifOpt V10 — Speed-Format-Targeted Accuracy Booster (`speed_format_opt.py`).
+VerifOpt — Speed-Format-Targeted Accuracy Booster (`speed_format_opt.py`).
 
 Dramatically boosts the Schur-Hessian accuracy of Blackwell's highest-throughput GGML formats
 (`mxfp4`, `q4_0`, `iq4_nl`, `iq3_xxs`) at 100% unmodified `llama.cpp` b13043 disk layout,
@@ -18,10 +18,10 @@ exact `0.0e+00` diff vs `gguf.quants.dequantize`, and zero-sync batched GPU spee
        - Tests BOTH `+d` and `-d` (exploiting asymmetric `[-8, +7]` / `[-127, +113]` range!) across
          the 5-point clipping grid per 32-elem block INSIDE batched Schur-LDLQ and Full-`H_eff` CD.
   3. `IQ3_XXS` Multi-Clip Sub-Block Base Fitting (`fit_iq3_xxs_multiclip_base`):
-       - 3-point per-subblock clipping + 3-point super-block `d_f16` scale search feeding V9's
+       - 3-point per-subblock clipping + 3-point super-block `d_f16` scale search feeding 's
          4+4 paired-parity Cholesky LDLQ & 8x8 H_eff joint parity CD.
 
-Every routine enforces strict per-row monotonic descent (`L_V10[r] <= L_prev[r]`)!
+Every routine enforces strict per-row monotonic descent (`L[r] <= L_prev[r]`)!
 """
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ def _batch_local_32_P_padded(
     use_act_order: bool = True,
 ) -> tuple[torch.Tensor, list[list[torch.Tensor]], torch.Tensor | None, torch.Tensor | None]:
     """
-    V11 Batched Reversed Cholesky + single batched `P_pad_all` (n_b, 7, 4, 32) for 32-elem blocks!
+     Batched Reversed Cholesky + single batched `P_pad_all` (n_b, 7, 4, 32) for 32-elem blocks!
     """
     n_b = H32.shape[0]
     dev = H32.device
@@ -86,14 +86,6 @@ def _batch_local_32_P_padded(
     return P_pad_all, P_all, pi, inv_pi
 
 
-@torch.no_grad()
-def _batch_local_32_P(
-    H32: torch.Tensor,
-    use_act_order: bool = True,
-) -> tuple[list[list[torch.Tensor]], torch.Tensor | None, torch.Tensor | None]:
-    """Backwards-compatible 3-tuple wrapper over `_batch_local_32_P_padded`."""
-    _, P_all, pi, inv_pi = _batch_local_32_P_padded(H32, use_act_order=use_act_order)
-    return P_all, pi, inv_pi
 
 
 @torch.no_grad()
@@ -188,7 +180,7 @@ def _local_32_ldlq_q40_iq4nl_batched(
 
 @torch.no_grad()
 def _factor_blocks_32_cholesky(H_p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """V11 Reversed Cholesky of `H_p^{-1}` -> `(U_blk, H_bb_all)` for `n_b` 32-col blocks."""
+    """ Reversed Cholesky of `H_p^{-1}` -> `(U_blk, H_bb_all)` for `n_b` 32-col blocks."""
     B = H_p.shape[0]
     n_b = B // 32
     dev = H_p.device
@@ -375,7 +367,7 @@ def mxfp4_coupled_e8m0_cd_sb(
     cd32_cache: dict[str, torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Batched zero-sync V10 Coupled `(e_b, c_b)` Full-`H_eff` Block Coordinate Descent for MXFP4!
+    Batched zero-sync  Coupled `(e_b, c_b)` Full-`H_eff` Block Coordinate Descent for MXFP4!
     Tests ALL candidate exponents `{e_cur+de}` + `{e_tgt, e_tgt-1}` IN ONE BATCHED CALL
     with intra-32 ActOrder Schur-LDLQ against the exact Newton target `w_cur - G_b H_bb^{-1}`,
     accepting strictly iff exact global quadratic `dL < -1e-12`, followed by 4-col Block CD!
@@ -699,7 +691,7 @@ def q40_iq4nl_coupled_cd_sb(
     cd32_cache: dict[str, torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Batched zero-sync V10 Coupled `(d_f16, c_b)` Full-`H_eff` Block CD for `q4_0` / `iq4_nl`!
+    Batched zero-sync  Coupled `(d_f16, c_b)` Full-`H_eff` Block CD for `q4_0` / `iq4_nl`!
     Tests ALL 5 coupled scale+sign candidates IN PARALLEL with intra-32 ActOrder local LDLQ
     against exact Newton target `W_tgt = w_cur - G_b H_bb^{-1}`, plus closed-form FP16 `d`
     polish and 4-col Block CD! Strictly non-increasing on 100% of rows!
@@ -835,7 +827,7 @@ def fit_iq3_xxs_multiclip_base(
     clip_grid: tuple[float, ...] = (0.86, 0.93, 1.00),
 ) -> torch.Tensor:
     """
-    V10 Multi-Clip Sub-Block Base Packer for `IQ3_XXS` (3.0625 bpw, 98 B/256):
+     Multi-Clip Sub-Block Base Packer for `IQ3_XXS` (3.0625 bpw, 98 B/256):
       - Evaluates 3-point per-subblock clipping on `s_sb` BEFORE quantizing super-block `d_f16`
       - Evaluates 3-point super-block `d_clip in (0.90, 0.95, 1.00)` with 4-bit `sc_i` refit
       - Exact weighted even-parity 8-elem sign projection (`ksigns_iq2xs[128]`), 0.0e+00 diff!

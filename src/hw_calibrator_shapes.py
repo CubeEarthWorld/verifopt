@@ -1,5 +1,5 @@
 """
-VerifOpt V10 — Shape-Exact Real-Kernel GPU Latency Calibrator (`hw_calibrator_v10.py`).
+VerifOpt — Shape-Exact Real-Kernel GPU Latency Calibrator (`hw_calibrator_shapes.py`).
 
 Calibrates actual unmodified `llama.cpp` b13043 CUDA kernels across ALL 5 real LLM tensor
 shape regimes AND all 11 candidate GGML formats (`mxfp4`, `q4_0`, `iq4_nl`, `q4_K`,
@@ -39,7 +39,7 @@ from gguf import GGMLQuantizationType, GGML_QUANT_SIZES
 from ggml_codec import GGML_SPECS
 
 # All 10 VerifOpt GPU-packable qtypes + q5_0 live probe
-CALIB_QTYPES_V10 = [
+CALIB_QTYPES = [
     "mxfp4", "q4_0", "iq4_nl", "q4_K", "iq4_xs",
     "iq3_xxs", "iq3_s", "q5_0", "q5_K", "q6_K", "q8_0",
 ]
@@ -66,7 +66,7 @@ def _qtype_meta(qname: str) -> tuple[int, int, int]:
     return int(qt), bs, ts
 
 
-def _make_valid_block_v10(qname: str) -> bytes:
+def _make_valid_block(qname: str) -> bytes:
     """Create 1 valid aligned GGML block with small finite scale (CUDA timing is data-independent)."""
     _, _, ts = _qtype_meta(qname)
     b = bytearray(ts)
@@ -214,7 +214,7 @@ def write_mixed_micro_gguf(
 
     slabs: dict[str, bytes] = {}
     for qn in set(q for _, _, _, _, _, q in entries if q is not None):
-        unit = _make_valid_block_v10(qn)
+        unit = _make_valid_block(qn)
         slabs[qn] = unit * max(1, (4 * 1024 * 1024) // len(unit))
     f32_one = struct.pack("<f", 1.0) * d_model
 
@@ -317,9 +317,9 @@ def classify_tensor_shape(
     return "square_proj"
 
 
-def calibrate_gpu_v10_shapes(
+def calibrate_gpu_shapes(
     llama_bench: str | Path = "tools/llama-cpp/llama-bench.exe",
-    out_json: str | Path = "results/hw_profile_v10_shapes.json",
+    out_json: str | Path = "results/hw_profile_shapes_map.json",
     qtypes: list[str] | None = None,
     reps: int = 3,
     n_prompt: int = 512,
@@ -332,7 +332,7 @@ def calibrate_gpu_v10_shapes(
     t0 = time.perf_counter()
     bench_exe = Path(llama_bench)
     assert bench_exe.exists(), f"llama-bench not found at {bench_exe}"
-    qlist = list(qtypes or CALIB_QTYPES_V10)
+    qlist = list(qtypes or CALIB_QTYPES)
     if "q4_K" not in qlist:
         qlist.insert(0, "q4_K")
 
@@ -347,7 +347,7 @@ def calibrate_gpu_v10_shapes(
     supported_qtypes: list[str] = []
 
     # Probe which qtypes load cleanly in llama-bench (specifically checking q5_0 & all 10 packable)
-    with tempfile.TemporaryDirectory(prefix="verifopt_v10_probe_") as td:
+    with tempfile.TemporaryDirectory(prefix="verifopt_probe_") as td:
         td_p = Path(td)
         for qn in qlist:
             mp = td_p / f"chk_{qn}.gguf"
@@ -370,7 +370,7 @@ def calibrate_gpu_v10_shapes(
         rep_shape: tuple[int, int],
     ) -> dict[str, Any]:
         nonlocal gpu_desc, build_commit
-        with tempfile.TemporaryDirectory(prefix=f"verifopt_v10_{rname}_") as td:
+        with tempfile.TemporaryDirectory(prefix=f"verifopt_{rname}_") as td:
             td_p = Path(td)
             paths: list[Path] = []
             metas: dict[str, dict[str, Any]] = {}
@@ -516,7 +516,7 @@ def calibrate_gpu_v10_shapes(
 
     elapsed_s = time.perf_counter() - t0
     out = {
-        "version": "VerifOpt V10 Shape-Exact Hardware Profile",
+        "version": "VerifOpt Shape-Exact Hardware Profile",
         "gpu": gpu_desc,
         "llama_cpp_commit": build_commit,
         "calib_elapsed_s": round(elapsed_s, 2),
@@ -578,7 +578,7 @@ def probe_real_topology_ceiling(
         # Probe one qtype at a time in temp dir to keep peak temp disk <= 2.5 GB!
         for qn in qlist:
             code, bs, ts = _qtype_meta(qn)
-            unit = _make_valid_block_v10(qn)
+            unit = _make_valid_block(qn)
             with tempfile.TemporaryDirectory(prefix=f"verifopt_ceil_{qn}_") as td:
                 dst = Path(td) / f"ceil_{qn}.gguf"
                 ov: dict[str, str] = {}
@@ -605,7 +605,7 @@ def probe_real_topology_ceiling(
                         reps_s, rem = divmod(nb, len(slab))
                         raw = (slab * reps_s) + slab[:rem]
                     else:
-                        u2 = _make_valid_block_v10(tq)
+                        u2 = _make_valid_block(tq)
                         raw = u2 * (nb // len(u2))
                     wr.write_tensor(n, raw)
                 wr.finalize()
@@ -638,7 +638,7 @@ def probe_real_topology_ceiling(
                 dst = Path(td) / f"align_{al}.gguf"
                 ov = {n: "mxfp4" for n in quant_names}
                 wr = store.open_streaming_writer(dst, optimize_layout=True, alignment=al, qtype_overrides=ov)
-                unit = _make_valid_block_v10("mxfp4")
+                unit = _make_valid_block("mxfp4")
                 slab = unit * max(1, (2 * 1024 * 1024) // len(unit))
                 for n in ov:
                     nel = 1
@@ -675,24 +675,24 @@ def probe_real_topology_ceiling(
     return results
 
 
-def load_or_calibrate_v10(
-    profile_path: str | Path = "results/hw_profile_v10_shapes.json",
+def load_or_calibrate_shapes(
+    profile_path: str | Path = "results/hw_profile_shapes_map.json",
     llama_bench: str | Path = "tools/llama-cpp/llama-bench.exe",
 ) -> dict[str, Any]:
     p = Path(profile_path)
     if p.exists():
         return json.loads(p.read_text(encoding="utf-8"))
-    return calibrate_gpu_v10_shapes(llama_bench=llama_bench, out_json=p)
+    return calibrate_gpu_shapes(llama_bench=llama_bench, out_json=p)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--llama-bench", default="tools/llama-cpp/llama-bench.exe")
-    ap.add_argument("--out", default="results/hw_profile_v10_shapes.json")
+    ap.add_argument("--out", default="results/hw_profile_shapes_map.json")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--probe-ceilings", nargs="*", default=[])
     args = ap.parse_args()
-    prof = calibrate_gpu_v10_shapes(args.llama_bench, args.out, reps=args.reps)
+    prof = calibrate_gpu_shapes(args.llama_bench, args.out, reps=args.reps)
     if args.probe_ceilings:
         ceilings = {}
         for mp in args.probe_ceilings:

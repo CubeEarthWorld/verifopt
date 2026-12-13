@@ -996,7 +996,7 @@ def optimize_3dgs(
     bbox_max = [float(v) for v in xyz_orig.max(axis=0)] if N > 0 else [0.0, 0.0, 0.0]
 
     _check_cancel(cancel_event)
-    _emit_progress(progress_cb, "gauge_v3", "Morton & Quat Canonicalize", 20.0, t0, f"Canonicalizing {N:,} Gaussians on {dev.type.upper()}")
+    _emit_progress(progress_cb, "gauge", "Morton & Quat Canonicalize", 20.0, t0, f"Canonicalizing {N:,} Gaussians on {dev.type.upper()}")
 
     # Step A: Exact Quaternion Canonicalization (GPU strict IEEE-754)
     rot_t = torch.from_numpy(rot_orig).to(dev)

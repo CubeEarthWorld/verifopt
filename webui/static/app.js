@@ -5,7 +5,7 @@ import { applyI18n, formatApiError, getLang, getLocale, initLang, setLang, t } f
 
 const ALL_QTYPES = ["q8_0", "q6_K", "q5_K", "q4_K", "mxfp4", "iq4_nl", "iq4_xs", "iq3_s", "iq3_xxs"];
 const DEFAULT_STAGES = ["inspect", "calib", "fisher", "pass1", "pass2", "e2e_polish", "write", "verify", "done"];
-const LOSSLESS_STAGES = ["inspect", "gauge_v3", "done"];
+const LOSSLESS_STAGES = ["inspect", "gauge", "done"];
 const DENOISE_STAGES = ["inspect", "denoise", "done"];
 const TABS = ["optimize", "verify", "history"];
 const QUICK_MAX = 6;
@@ -1244,7 +1244,7 @@ function attachJob(job) {
 
 function stageOrderForJob(job) {
   const st = job.progress?.stage || job.stage || "";
-  if (st === "gauge_v3") return LOSSLESS_STAGES;
+  if (st === "gauge") return LOSSLESS_STAGES;
   if (st === "denoise") return DENOISE_STAGES;
   if (job.level === 0 && job.config?.preserve_codes) return DENOISE_STAGES;
   return DEFAULT_STAGES;
@@ -1428,7 +1428,7 @@ function layoutFact(layout) {
 
 function jobCertificate(job) {
   const res = job.result || {};
-  const certMeta = res.certificate || res.v12_certificate || {};
+  const certMeta = res.certificate || res.certificate || {};
   const modality = res.modality || job.modality || "llm";
   const dq = res.disk_quant_audit || null;
   const de = res.disk_exact_verification || null;

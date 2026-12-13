@@ -1,11 +1,11 @@
 """
-VerifOpt V4 — Streaming GGUF/Safetensors-Native Exact Forward Runner,
+VerifOpt — Streaming GGUF/Safetensors-Native Exact Forward Runner,
 Full-Hessian Collector, Cross-Layer QEP, and GGML Super-Block-Coupled Cholesky LDLQ.
 
 Supports:
   - LFM3-1.7B (Sandwich-Norm, ShortConv width-7, QK-Norm, per-head attn_gate, SWA + partial RoPE rope_freqs, SwiGLU)
   - LFM2-2.6B-Exp (Pre-Norm, ShortConv width-3, QK-Norm, GQA + RoPE, SwiGLU, token_embd_norm)
-  - Llama / Qwen / Mistral / Gemma (Pre-Norm/Sandwich, Gemma 1+w RMSNorm, linear biases, tied/untied lm_head)
+  - Llama-style decoder (Pre-Norm/Sandwich, offset 1+w RMSNorm, linear biases, tied/untied lm_head)
   - Both unquantized BF16/F16 AND already-quantized GGUF inputs transparently via WeightStore!
 """
 from __future__ import annotations
@@ -150,7 +150,7 @@ def extract_forward_config(meta: dict[str, Any], topo: ModelTopology, specs: dic
     else:
         swa_pattern = [False] * topo.n_layers
 
-    # In llama.cpp, lfm2/lfm3/qwen/gemma/mistral/phi use NeoX (half-split) RoPE; llama uses interleaved unless noted
+    # In llama.cpp, most archs use NeoX (half-split) RoPE; some use interleaved unless noted
     rope_neox = arch not in ("llama",)
     bos_id = meta.get("tokenizer.ggml.bos_token_id")
     add_bos = meta.get("tokenizer.ggml.add_bos_token")
@@ -179,8 +179,8 @@ def _opt_post_norm_key(specs: dict[str, Any], naming: str, lid: int, kind: str) 
         )
     else:
         if kind == "op":
-            # In HF Pre-Norm (Llama/Qwen/Mistral/Phi), `post_attention_layernorm` is the FFN pre-norm!
-            # It is ONLY a true Sandwich post-attention norm when a separate FFN pre/post norm exists (Gemma-2/3).
+            # In HF Pre-Norm (standard decoders), `post_attention_layernorm` is the FFN pre-norm!
+            # It is ONLY a true Sandwich post-attention norm when a separate FFN pre/post norm exists (sandwich-norm models).
             is_hf_sandwich = (
                 f"model.layers.{lid}.pre_feedforward_layernorm.weight" in specs
                 or f"model.layers.{lid}.post_feedforward_layernorm.weight" in specs
@@ -392,197 +392,6 @@ def _get_layer_rope_and_swa(
     return cos, sin, win
 
 
-@torch.no_grad()
-def evaluate_streaming_ppl(
-    model_path: str | Path,
-    token_ids: list[int],
-    n_chunks: int = 4,
-    ctx_len: int = 512,
-    microbatch: int = 4,
-    device: str = "cuda",
-    split_order: str = "BCX",
-    flip_conv: bool = False,
-    swa_true_is_swa: bool = True,
-    rope_freqs_on_swa: bool = False,
-    post_norm_inside_res: bool = True,
-) -> dict[str, Any]:
-    """
-    Streaming layer-by-layer perplexity & greedy top-1 evaluator (zero full-model VRAM!).
-    Matches llama-perplexity.exe evaluation protocol (evaluates second half of each `ctx_len` chunk).
-    """
-    with open_weight_store(model_path) as store:
-        specs = store.specs()
-        meta = store.metadata()
-        graph = build_arch_graph(specs, meta)
-        topo = graph.topology
-        fwd_cfg = extract_forward_config(meta, topo, specs)
-
-        # llama-perplexity splits token_ids directly into contiguous ctx_len chunks,
-        # prepending BOS at chunk[0] for chunks >= 1 when tokenizer.ggml.add_bos_token is true.
-        bos_id = fwd_cfg["bos_id"] if fwd_cfg.get("add_bos", False) else None
-        chunks = []
-        for ci in range(n_chunks):
-            s = ci * ctx_len
-            if s + ctx_len > len(token_ids):
-                break
-            ch = list(token_ids[s : s + ctx_len])
-            if bos_id is not None and ci > 0:
-                ch[0] = bos_id
-            chunks.append(ch)
-        inp = torch.tensor(chunks, dtype=torch.long)  # (N_c, T)
-        n_c, T = inp.shape
-
-        # Embed tokens (FP32 residual stream matches llama.cpp FP32 residual precision!)
-        w_emb = store.read_tensor_fp32(topo.embd_key, device=device)
-        X = w_emb[inp.to(device)].float()  # (N_c, T, D)
-        del w_emb
-
-        rope_freqs = store.read_tensor_fp32("rope_freqs.weight", device=device) if fwd_cfg["has_rope_freqs"] else None
-        rope_cache: dict[tuple[bool, int], tuple[torch.Tensor, torch.Tensor]] = {}
-
-        sc_by_l = {u.layer_id: u for u in graph.shortconv_units}
-        at_by_l = {u.layer_id: u for u in graph.attn_units}
-        sw_by_l = {u.layer_id: u for u in graph.swiglu_units}
-
-        for lid in range(topo.n_layers):
-            # 1. Operator (ShortConv or Attention)
-            if lid in sc_by_l:
-                u = sc_by_l[lid]
-                nw = store.read_tensor_fp32(u.norm_key, device=device)
-                wi = store.read_tensor_fp32(u.in_proj_key, device=device)
-                wc = store.read_tensor_fp32(u.conv_key, device=device)
-                wo = store.read_tensor_fp32(u.out_proj_key, device=device)
-                bi = store.read_tensor_fp32(u.in_bias, device=device) if u.in_bias else None
-                bc = store.read_tensor_fp32(u.conv_bias, device=device) if u.conv_bias else None
-                bo = store.read_tensor_fp32(u.out_bias, device=device) if u.out_bias else None
-                pn_k = _opt_post_norm_key(specs, topo.naming, lid, "op")
-                pn_w = store.read_tensor_fp32(pn_k, device=device) if pn_k else None
-                for b0 in range(0, n_c, microbatch):
-                    b1 = min(b0 + microbatch, n_c)
-                    xm = X[b0:b1].float()
-                    xn = rmsnorm_exact(xm, nw, topo.rms_eps, u.norm_offset)
-                    op_out, _ = run_shortconv_op(xn, wi, wc, wo, bi, bc, bo, split_order=split_order, flip_conv=flip_conv)
-                    if pn_w is not None:
-                        if post_norm_inside_res:
-                            X[b0:b1] = xm + rmsnorm_exact(op_out, pn_w, topo.rms_eps, u.norm_offset)
-                        else:
-                            X[b0:b1] = rmsnorm_exact(xm + op_out, pn_w, topo.rms_eps, u.norm_offset)
-                    else:
-                        X[b0:b1] = xm + op_out
-                del nw, wi, wc, wo, bi, bc, bo, pn_w
-            elif lid in at_by_l:
-                u = at_by_l[lid]
-                nw = store.read_tensor_fp32(u.norm_key, device=device)
-                if u.fused_qkv_key:
-                    qkv = store.read_tensor_fp32(u.fused_qkv_key, device=device)
-                    qd, kvd = u.n_q_heads * u.head_dim, u.n_kv_heads * u.head_dim
-                    wq, wk, wv = qkv[:qd], qkv[qd : qd + kvd], qkv[qd + kvd :]
-                else:
-                    wq = store.read_tensor_fp32(u.q_key, device=device)
-                    wk = store.read_tensor_fp32(u.k_key, device=device)
-                    wv = store.read_tensor_fp32(u.v_key, device=device)
-                wo = store.read_tensor_fp32(u.o_key, device=device)
-                qn = store.read_tensor_fp32(u.q_norm_key, device=device) if u.q_norm_key else None
-                kn = store.read_tensor_fp32(u.k_norm_key, device=device) if u.k_norm_key else None
-                wg = store.read_tensor_fp32(u.gate_key, device=device) if u.gate_key else None
-                bq = store.read_tensor_fp32(u.q_bias, device=device) if u.q_bias else None
-                bk = store.read_tensor_fp32(u.k_bias, device=device) if u.k_bias else None
-                bv = store.read_tensor_fp32(u.v_bias, device=device) if u.v_bias else None
-                bo = store.read_tensor_fp32(u.o_bias, device=device) if u.o_bias else None
-                pn_k = _opt_post_norm_key(specs, topo.naming, lid, "op")
-                pn_w = store.read_tensor_fp32(pn_k, device=device) if pn_k else None
-
-                pat_val = fwd_cfg["swa_pattern"][lid] if lid < len(fwd_cfg["swa_pattern"]) else False
-                is_swa = (pat_val if swa_true_is_swa else (not pat_val)) if fwd_cfg["swa_window"] > 0 else False
-                rkey = (is_swa, u.head_dim)
-                if rkey not in rope_cache:
-                    base = fwd_cfg["freq_base_swa"] if is_swa else fwd_cfg["freq_base"]
-                    rf = rope_freqs if (rope_freqs_on_swa or not is_swa) else None
-                    rope_cache[rkey] = build_rope_cos_sin(T, u.head_dim, base, rope_freqs=rf, device=device)
-                cos, sin = rope_cache[rkey]
-                win = fwd_cfg["swa_window"] if is_swa else 0
-
-                for b0 in range(0, n_c, microbatch):
-                    b1 = min(b0 + microbatch, n_c)
-                    xm = X[b0:b1].float()
-                    xn = rmsnorm_exact(xm, nw, topo.rms_eps, u.norm_offset)
-                    op_out, _ = run_attn_op(
-                        xn, wq, wk, wv, wo, u.n_q_heads, u.n_kv_heads, u.head_dim,
-                        cos, sin, eps=topo.rms_eps, norm_offset=u.norm_offset,
-                        qn=qn, kn=kn, wg=wg, gate_mode=u.gate_mode,
-                        bq=bq, bk=bk, bv=bv, bo=bo, neox=fwd_cfg["rope_neox"], swa_window=win,
-                    )
-                    if pn_w is not None:
-                        if post_norm_inside_res:
-                            X[b0:b1] = xm + rmsnorm_exact(op_out, pn_w, topo.rms_eps, u.norm_offset)
-                        else:
-                            X[b0:b1] = rmsnorm_exact(xm + op_out, pn_w, topo.rms_eps, u.norm_offset)
-                    else:
-                        X[b0:b1] = xm + op_out
-                del nw, wq, wk, wv, wo, qn, kn, wg, bq, bk, bv, bo, pn_w
-
-            # 2. FFN (SwiGLU)
-            if lid in sw_by_l:
-                u = sw_by_l[lid]
-                nw = store.read_tensor_fp32(u.norm_key, device=device)
-                if u.fused_gate_up_key:
-                    gu = store.read_tensor_fp32(u.fused_gate_up_key, device=device)
-                    h_sz = gu.shape[0] // 2
-                    wg_f, wu_f = gu[:h_sz], gu[h_sz:]
-                else:
-                    wg_f = store.read_tensor_fp32(u.gate_key, device=device)
-                    wu_f = store.read_tensor_fp32(u.up_key, device=device)
-                wd_f = store.read_tensor_fp32(u.down_key, device=device)
-                bg = store.read_tensor_fp32(u.gate_bias, device=device) if u.gate_bias else None
-                bu = store.read_tensor_fp32(u.up_bias, device=device) if u.up_bias else None
-                bd = store.read_tensor_fp32(u.down_bias, device=device) if u.down_bias else None
-                pn_k = _opt_post_norm_key(specs, topo.naming, lid, "ffn")
-                pn_w = store.read_tensor_fp32(pn_k, device=device) if pn_k else None
-
-                for b0 in range(0, n_c, microbatch):
-                    b1 = min(b0 + microbatch, n_c)
-                    xm = X[b0:b1].float()
-                    xn = rmsnorm_exact(xm, nw, topo.rms_eps, u.norm_offset)
-                    ff_out, _ = run_swiglu_op(xn, wg_f, wu_f, wd_f, bg, bu, bd)
-                    if pn_w is not None:
-                        if post_norm_inside_res:
-                            X[b0:b1] = xm + rmsnorm_exact(ff_out, pn_w, topo.rms_eps, u.norm_offset)
-                        else:
-                            X[b0:b1] = rmsnorm_exact(xm + ff_out, pn_w, topo.rms_eps, u.norm_offset)
-                    else:
-                        X[b0:b1] = xm + ff_out
-                del nw, wg_f, wu_f, wd_f, bg, bu, bd, pn_w
-
-        # Final norm + LM head
-        out_nw = store.read_tensor_fp32(topo.output_norm_key, device=device) if topo.output_norm_key else None
-        lm_key = topo.output_key if topo.output_key else topo.embd_key
-        w_lm = store.read_tensor_fp32(lm_key, device=device)
-
-        first = T // 2  # llama-perplexity evaluates positions [T//2 .. T-2] predicting [T//2+1 .. T-1]
-        cum_nll = 0.0
-        cum_cnt = 0
-        chunk_ppls = []
-        top1_preds = []
-        for ci in range(n_c):
-            h_c = X[ci].float()
-            if out_nw is not None:
-                h_c = rmsnorm_exact(h_c, out_nw, topo.rms_eps, topo.norm_offset)
-            # Only compute logits for evaluated slice [first .. T-2] to keep VRAM tiny!
-            logits = F.linear(h_c[first : T - 1], w_lm)
-            targets = inp[ci, first + 1 : T].to(device)
-            nll = F.cross_entropy(logits, targets, reduction="sum").item()
-            cum_nll += nll
-            cum_cnt += int(targets.numel())
-            chunk_ppls.append(round(math.exp(cum_nll / cum_cnt), 4))
-            top1_preds.append(logits.argmax(dim=-1).cpu().tolist())
-        del w_lm, out_nw
-        return {
-            "arch": topo.arch,
-            "n_chunks": n_c,
-            "chunk_ppls": chunk_ppls,
-            "final_ppl": chunk_ppls[-1],
-            "top1_preds": top1_preds,
-        }
 
 
 # ---------------------------------------------------------------------------
@@ -613,7 +422,7 @@ def _hessian_row_losses(w_orig: torch.Tensor, w_hat: torch.Tensor, H: torch.Tens
 def _compute_cholesky_u_inv(H: torch.Tensor, damp_beta: float = 0.01) -> tuple[torch.Tensor, torch.Tensor, float]:
     """
     Compute numerically stable upper-triangular Cholesky factor U of H_lam^{-1} (U^T U = H_lam^{-1}).
-    V11 uses Why3-proved `ReversedCholeskyExactIdentity` (J H J = L L^T -> U = J L^{-1} J):
+     uses Why3-proved `ReversedCholeskyExactIdentity` (J H J = L L^T -> U = J L^{-1} J):
     1x Cholesky + 1x TRSM instead of 3x O(F^3) factorizations, mathematically identical!
     """
     from fast_math_opt import reversed_cholesky_u_inv
@@ -633,7 +442,7 @@ def apply_qep_target(
     """
     Closed-form Cross-Layer Quantization Error Propagation (QEP) target correction in fast normalized FP32:
       W_target = W_orig + alpha_qep * W_orig @ (Delta_X^T X_hat) @ (H_hat + lam I)^{-1}
-    V11 Why3 Module 25b `qep_direct_solve_via_u`: when `pre_sched` is supplied for sibling projections
+     Why3 Module 25b `qep_direct_solve_via_u`: when `pre_sched` is supplied for sibling projections
     (`attn_q/k/v/gate`, `ffn_gate/up`), computes `(W C) H^{-1} = ((W C_p) U^T) U` directly from cached
     upper-triangular `U` without redundant Cholesky factorization!
     """
@@ -875,7 +684,7 @@ def ldlq_quantize_and_pack_gpu(
                         W_sb[:, j1:].addmm_(er, U_SS[j0:j1, j1:], alpha=-1.0)
                 blk_s = pack_locked_sb_codes(grid, codes_sb)
 
-            # Step 3c: V6 Full-H_eff Alternating Discrete Super-Block CD Polish + Exact disk dequant!
+            # Step 3c:  Full-H_eff Alternating Discrete Super-Block CD Polish + Exact disk dequant!
             if cd_sweeps > 0:
                 assert H_eff is not None
                 blk_s, w_hat_s = polish_sb_full_h_gpu(

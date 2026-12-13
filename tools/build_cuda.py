@@ -1,5 +1,5 @@
 """
-Cross-platform build script for VerifOpt V11 CUDA fused kernel library:
+Cross-platform build script for VerifOpt CUDA fused kernel library:
   - Windows: invokes MSVC vcvars64.bat + nvcc -O3 -arch=sm_120 --shared -> tools/verifopt_cuda.dll
   - Linux:   invokes nvcc -O3 -Xcompiler -fPIC --shared -> tools/verifopt_cuda.so
 

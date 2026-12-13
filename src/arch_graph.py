@@ -1,10 +1,10 @@
 """
-VerifOpt V3 — Fail-Closed Universal Architecture Topology & Typed Gauge Graph (`arch_graph.py`).
+VerifOpt — Fail-Closed Universal Architecture Topology & Typed Gauge Graph (`arch_graph.py`).
 
 Pure metadata + tensor-spec inspection (zero hardcoded model names or layer counts!):
   - Detects Pre-Norm vs Sandwich-Norm (`post_attention_norm`/`post_ffw_norm`/`post_feedforward_layernorm`)
   - Detects Tied vs Untied embeddings (`output.weight` / `lm_head.weight`) + `output_norm_key`
-  - Detects Gemma `1+w` offset RMSNorm (`norm_offset = 1.0`, fixes B7) & LayerNorm with bias (fail-closed)
+  - Detects offset `1+w` offset RMSNorm (`norm_offset = 1.0`, fixes B7) & LayerNorm with bias (fail-closed)
   - Parses per-layer `n_q_heads`, `n_kv_heads`, `head_dim` including GGUF ARRAY fields (fixes B16!)
   - Detects Linear Biases (`*.bias`), QK-Norm (`attn_q_norm`/`attn_k_norm`), `attn_gate` kind (per-head scalar vs per-element)
   - Detects Fused projections (`gate_up_proj`, `qkv_proj`), ShortConv arbitrary width, and 3D MoE experts + mandatory router coupling
@@ -37,15 +37,6 @@ class ModelTopology:
     n_experts: int = 0
 
 
-@dataclass(frozen=True)
-class NormLinearUnit:
-    layer_id: int
-    role: str  # "ffn" | "attn" | "shortconv"
-    norm_key: str
-    norm_offset: float
-    linear_keys: tuple[str, ...]
-    bias_keys: tuple[str | None, ...] = ()
-    router_key: str | None = None  # Mandatory sibling consumer on MoE FFN!
 
 
 @dataclass(frozen=True)
@@ -166,7 +157,7 @@ def build_arch_graph(specs: dict[str, TensorSpec], metadata: dict[str, Any]) -> 
             lids.add(int(parts[2]))
     n_layers = (max(lids) + 1) if lids else int(metadata.get(f"{arch}.block_count") or cfg.get("num_hidden_layers") or 0)
 
-    # Detect RMSNorm kind (DiT AdaLN fail-closed vs Gemma offset 1+w vs LayerNorm with bias vs standard RMSNorm)
+    # Detect RMSNorm kind (DiT AdaLN fail-closed vs offset 1+w vs LayerNorm with bias vs standard RMSNorm)
     has_adaln = (
         arch in ("dit", "flux", "sd3", "pixart", "wan", "diffusion_transformer")
         or bool(cfg.get("adaln"))
@@ -295,7 +286,7 @@ def build_arch_graph(specs: dict[str, TensorSpec], metadata: dict[str, Any]) -> 
             fn_cands = (f"{p}ffn_norm.weight", f"{p}pre_feedforward_layernorm.weight", f"{p}post_attention_layernorm.weight")
             fn_k = next((k for k in fn_cands if k in key_set), None)
             if fn_k and static_norm_ok:
-                # Dense Llama/Qwen/Gemma/Mistral
+                # Dense decoder-only
                 if all(f"{p}mlp.{x}.weight" in key_set for x in ("gate_proj", "up_proj", "down_proj")):
                     gk, uk, dk = f"{p}mlp.gate_proj.weight", f"{p}mlp.up_proj.weight", f"{p}mlp.down_proj.weight"
                     gb, ub, db = _opt_bias(key_set, gk), _opt_bias(key_set, uk), _opt_bias(key_set, dk)

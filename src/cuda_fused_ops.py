@@ -1,5 +1,5 @@
 """
-VerifOpt V11 — Clean ctypes Loader & Automatic PyTorch Fallback for Fused CUDA Kernels.
+VerifOpt — Clean ctypes Loader & Automatic PyTorch Fallback for Fused CUDA Kernels.
 
 Loads `tools/verifopt_cuda.dll` (Windows) or `tools/verifopt_cuda.so` (Linux) compiled
 WITHOUT `--use_fast_math` for strict IEEE-754 parity with PyTorch and `gguf.quants.dequantize`.

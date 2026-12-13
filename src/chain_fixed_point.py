@@ -1,10 +1,10 @@
 """
-VerifOpt V6 — Whole-Model Chain-Propagated Multi-Round Fixed-Point Engine (`chain_fixed_point.py`).
+VerifOpt — Whole-Model Chain-Propagated Multi-Round Fixed-Point Engine (`chain_fixed_point.py`).
 
 Implements the coupled L-layer fixed-point optimizer across rounds t = 1 .. T:
   1. `CandidateState`: In-memory packed GGML + FP32 norm/bias overlay with O(1) rollback (zero temp-GGUF thrashing).
   2. `run_chain_quant_pass`: Coupled forward chain 0 -> L-1 with QEP + Output-Fisher-weighted Cholesky LDLQ
-     + V6 Full-H_SS Alternating Discrete Super-Block CD + optional closed-form ridge F32 `norm_w` alignment.
+     +  Full-H_SS Alternating Discrete Super-Block CD + optional closed-form ridge F32 `norm_w` alignment.
   3. `reallocate_mckp_with_fisher`: Dynamic Round-2 bit reallocation using post-quantization Output-Fisher Gamma^(2)
      AND exact measured Round-1 LDLQ+CD contraction ratios, strictly inside the same `target_bpw` & latency budget.
   4. `optimize_f32_norms_kl_distill`: End-to-end checkpointed KL-distillation over ONLY unquantized F32 norm vectors
@@ -267,7 +267,7 @@ def run_chain_quant_pass(
     """
     Execute a coupled forward chain across all L layers (0 -> L-1):
       - If `prev_state is None` (Round 1): quantizes EVERY non-COPY tensor with QEP + Fisher-weighted LDLQ
-        + V6 Full-H_SS Alternating Discrete Super-Block CD, plus live spectral-Lipschitz certification!
+        +  Full-H_SS Alternating Discrete Super-Block CD, plus live spectral-Lipschitz certification!
       - If `prev_state is not None` and `target_tensors is not None` (Round t >= 2):
         re-quantizes ONLY tensors in `target_tensors` (changed qtypes + top-K high-KLD tensors) while keeping
         all other tensors from `prev_state`, propagating the UPDATED quantized activations X_hat forward!
@@ -421,7 +421,7 @@ def run_chain_quant_pass(
         }
         return w_hat, (s_diff, s_orig, s_hat)
 
-    # --- Token Embedding (V6 Chunked Schur-LDLQ+CD on Tied LM-Head Hessian H_final!) ---
+    # --- Token Embedding ( Chunked Schur-LDLQ+CD on Tied LM-Head Hessian H_final!) ---
     w_emb_orig = store.read_tensor_fp32(topo.embd_key, device=device)
     if Q_global is not None:
         w_emb_orig = w_emb_orig @ Q_global.T
@@ -486,7 +486,7 @@ def run_chain_quant_pass(
                     state.n_ldlq += 1
                 state.ldlq_stats.append({
                     "name": topo.embd_key, "qtype": qt_emb, "qep": False,
-                    "method": "ldlq_v8_coupled_embd" if use_coupled_ldlq else "ldlq_cd_embd",
+                    "method": "ldlq_coupled_embd" if use_coupled_ldlq else "ldlq_cd_embd",
                     "beta": damp_beta, "h_loss_rtn": loss_rtn_tot, "h_loss_ldlq": loss_cd_tot,
                     "gain_pct": round((loss_cd_tot - loss_rtn_tot) / (loss_rtn_tot + 1e-30) * 100.0, 2),
                 })
@@ -1083,7 +1083,7 @@ def run_chain_quant_pass(
                     and alloc[sw_u.up_key] not in ("bf16", "f16", "f32")
                 )
                 if do_sib_comp:
-                    from v12_structure_opt import sibling_bilinear_quantize_up_gpu
+                    from structure_opt import sibling_bilinear_quantize_up_gpu
                     qt_u = alloc[sw_u.up_key]
                     if imp_fair_out is not None and H_in_m[m_uf].shape[0] == wu_f.shape[1]:
                         imp_fair_out[sw_u.up_key] = H_in_m[m_uf].diagonal().detach().float().clamp(min=1e-12).cpu()
@@ -1207,7 +1207,7 @@ def run_chain_quant_pass(
                     and (not is_copy_tensor(sw_u.up_key))
                 )
                 if do_quad_perm:
-                    from v12_structure_opt import permute_packed_ggml_rows, quad_aligned_swiglu_quantize_down_gpu
+                    from structure_opt import permute_packed_ggml_rows, quad_aligned_swiglu_quantize_down_gpu
                     rw_d = gamma_by_tensor.get(sw_u.down_key)
                     rw_d_dev = rw_d.to(device=device, dtype=torch.float32) if (rw_d is not None and rw_d.numel() == wd_f.shape[0]) else None
                     eff_out_d = coupled_outer_iters_lowbit

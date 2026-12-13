@@ -1,5 +1,5 @@
 """
-VerifOpt V7 — Universal First-Principles Domain-Fairness Calibration & Regularization (`fair_calib.py`).
+VerifOpt — Universal First-Principles Domain-Fairness Calibration & Regularization (`fair_calib.py`).
 
 Implements the Universal Domain-Fairness Axiom ("Never leave an unprotected nullspace ker(H)"):
   1. Intrinsic Zero-External-Bias Probe Generator (`--calib-mode fair_intrinsic`):
@@ -665,7 +665,7 @@ def self_generate_multilingual_seqs(
     eos_id = None
     if hasattr(reader.store, "metadata"):
         eos_id = reader.store.metadata().get("tokenizer.ggml.eos_token_id")
-    # V11 VRAM-adaptive batch_size: generate all <= 96 sequences in 1 GPU batch when >= 5.5 GiB VRAM free!
+    #  VRAM-adaptive batch_size: generate all <= 96 sequences in 1 GPU batch when >= 5.5 GiB VRAM free!
     eff_bs = batch_size
     if str(device).startswith("cuda") and len(seed_prefixes) > batch_size:
         free_b, _ = torch.cuda.mem_get_info()

@@ -1,5 +1,5 @@
 """
-VerifOpt V13 — Universal Diffusion Image & Diffusion LM Optimization Engine (`diffusion_opt.py`).
+VerifOpt — Universal Diffusion Image & Diffusion LM Optimization Engine (`diffusion_opt.py`).
 
 Supports:
   1. Modular Diffusion Image Pipelines (`model_index.json`):
@@ -455,7 +455,7 @@ def apply_safe_vo_hadamard_rotation(
         _, _, _, wo_q0, _ = generic_block_quant_affine(wo, bits=bits, group_size=group_size, symmetric=False, imp=imp_o0)
         dv0 = wv - wv_q0
         do0 = wo - wo_q0
-        loss_v0 = float(((dv0 * dv0) * (imp_v.unsqueeze(0) if imp_v is not None else 1.0)).sum().item())
+        loss = float(((dv0 * dv0) * (imp_v.unsqueeze(0) if imp_v is not None else 1.0)).sum().item())
         loss_o0 = float(((do0 * do0) * (imp_o0.unsqueeze(0) if imp_o0 is not None else 1.0)).sum().item())
 
         wv_r = torch.einsum("ji,hjk->hik", H_d, wv.view(nkv, hd, din)).reshape_as(wv).contiguous()
@@ -464,10 +464,10 @@ def apply_safe_vo_hadamard_rotation(
         _, _, _, wo_q1, _ = generic_block_quant_affine(wo_r, bits=bits, group_size=group_size, symmetric=False, imp=imp_o1)
         dv1 = wv_r - wv_q1
         do1 = wo_r - wo_q1
-        loss_v1 = float(((dv1 * dv1) * (imp_v.unsqueeze(0) if imp_v is not None else 1.0)).sum().item())
+        loss = float(((dv1 * dv1) * (imp_v.unsqueeze(0) if imp_v is not None else 1.0)).sum().item())
         loss_o1 = float(((do1 * do1) * (imp_o1.unsqueeze(0) if imp_o1 is not None else 1.0)).sum().item())
 
-        if (loss_v1 + loss_o1) < (loss_v0 + loss_o0) * 0.999:
+        if (loss + loss_o1) < (loss + loss_o0) * 0.999:
             if is_qkv:
                 new_qkv = wv_full.clone()
                 new_qkv[2 * do : 3 * do] = wv_r
@@ -714,89 +714,6 @@ def load_packed_diffusion_module(
 # ---------------------------------------------------------------------------
 # 4. Fair Activation Hessian Collector for Any PyTorch Module
 # ---------------------------------------------------------------------------
-@torch.no_grad()
-def collect_module_hessians(
-    model: nn.Module,
-    forward_fn: Callable[[], Any],
-    target_key_filter: Callable[[str], bool] | None = None,
-    max_hessian_dim: int = 4096,
-    device: str | torch.device = "cuda",
-) -> dict[str, torch.Tensor]:
-    """
-    Collect fair second-moment activation Hessians H = (1/N) sum X^T X for all `nn.Linear` and
-    `nn.Conv2d` layers (via unfold for Conv2d) during `forward_fn()`.
-    Keeps full `(I, I)` H on CPU for `I <= max_hessian_dim`, else diagonal `diag(H)` `(I,)`!
-    """
-    h_acc: dict[str, torch.Tensor] = {}
-    counts: dict[str, int] = {}
-    hooks = []
-
-    def _make_linear_hook(wkey: str):
-        def _hook(_mod: nn.Module, inp: tuple[torch.Tensor, ...], _out: Any) -> None:
-            x = inp[0].detach()
-            if x.ndim > 2:
-                x = x.reshape(-1, x.shape[-1])
-            I = x.shape[-1]
-            xf = x.float()
-            n_tok = int(xf.shape[0])
-            if n_tok == 0:
-                return
-            if I <= max_hessian_dim:
-                gram = (xf.T @ xf).cpu()
-            else:
-                gram = (xf * xf).sum(dim=0).cpu()
-            if wkey not in h_acc:
-                h_acc[wkey] = gram
-                counts[wkey] = n_tok
-            else:
-                h_acc[wkey].add_(gram)
-                counts[wkey] += n_tok
-        return _hook
-
-    def _make_conv2d_hook(wkey: str, conv: nn.Conv2d):
-        def _hook(_mod: nn.Module, inp: tuple[torch.Tensor, ...], _out: Any) -> None:
-            x = inp[0].detach().float()
-            # Subsample spatial locations if huge for fast O(1)-VRAM calibration
-            cols = F.unfold(
-                x, kernel_size=conv.kernel_size, dilation=conv.dilation,
-                padding=conv.padding, stride=conv.stride,
-            )  # (B, C_in*kH*kW, L)
-            B, K, L = cols.shape
-            if L > 1024:
-                step = max(L // 1024, 1)
-                cols = cols[:, :, ::step]
-            xf = cols.permute(0, 2, 1).reshape(-1, K)
-            n_tok = int(xf.shape[0])
-            if n_tok == 0:
-                return
-            gram = (xf.T @ xf).cpu() if K <= max_hessian_dim else (xf * xf).sum(dim=0).cpu()
-            if wkey not in h_acc:
-                h_acc[wkey] = gram
-                counts[wkey] = n_tok
-            else:
-                h_acc[wkey].add_(gram)
-                counts[wkey] += n_tok
-        return _hook
-
-    for mod_name, mod in model.named_modules():
-        wkey = f"{mod_name}.weight" if mod_name else "weight"
-        if target_key_filter is not None and not target_key_filter(wkey):
-            continue
-        if isinstance(mod, nn.Linear):
-            hooks.append(mod.register_forward_hook(_make_linear_hook(wkey)))
-        elif isinstance(mod, nn.Conv2d) and mod.groups == 1:
-            hooks.append(mod.register_forward_hook(_make_conv2d_hook(wkey, mod)))
-
-    try:
-        forward_fn()
-    finally:
-        for hk in hooks:
-            hk.remove()
-
-    out: dict[str, torch.Tensor] = {}
-    for k, g in h_acc.items():
-        out[k] = g / float(max(counts[k], 1))
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -895,7 +812,7 @@ def optimize_state_dict(
     # Level 0: Strict Lossless
     if level == 0 and uniform_naive_bits is None:
         _check_cancel()
-        _emit("gauge_v3", "Lossless Cleanup", 50.0, f"Cleaning & saving lossless {component_name or 'weights'}")
+        _emit("gauge", "Lossless Cleanup", 50.0, f"Cleaning & saving lossless {component_name or 'weights'}")
         out_tensors: dict[str, torch.Tensor] = {}
         max_w_err = 0.0
         for k, v in work_state.items():
@@ -1344,267 +1261,24 @@ def optimize_diffusion_model(
 # ---------------------------------------------------------------------------
 # 7. Exact Faithfulness Runner for `basil_duodit` Looped Diffusion LM (Basil-1B)
 # ---------------------------------------------------------------------------
-class _BasilLayerNorm(nn.Module):
-    def __init__(self, dim: int) -> None:
-        super().__init__()
-        self.dim = dim
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        with torch.amp.autocast("cuda", enabled=False):
-            return F.layer_norm(x, [self.dim], self.weight.to(x.dtype))
 
 
-class _BasilRotary(nn.Module):
-    def __init__(self, head_dim: int, base: int = 500000) -> None:
-        super().__init__()
-        inv_freq = 1.0 / (float(base) ** (torch.arange(0, head_dim, 2).float() / float(head_dim)))
-        self.register_buffer("inv_freq", inv_freq)
-
-    def forward(self, position_ids: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-        freqs = position_ids.to(self.inv_freq.dtype)[..., None] * self.inv_freq
-        return freqs.cos()[:, :, None, :].to(dtype), freqs.sin()[:, :, None, :].to(dtype)
 
 
-class _BasilTimestepEmbedder(nn.Module):
-    def __init__(self, hidden_size: int, freq_size: int = 256) -> None:
-        super().__init__()
-        self.freq_size = freq_size
-        self.mlp = nn.Sequential(
-            nn.Linear(freq_size, hidden_size, bias=True),
-            nn.SiLU(),
-            nn.Linear(hidden_size, hidden_size, bias=True),
-        )
-
-    def forward(self, t: torch.Tensor, out_dtype: torch.dtype | None = None) -> torch.Tensor:
-        shape = t.shape
-        flat = t.reshape(-1).float()
-        half = self.freq_size // 2
-        freqs = torch.exp(-math.log(10000.0) * torch.arange(half, device=t.device, dtype=torch.float32) / float(half))
-        args = flat[:, None] * freqs[None]
-        dt = out_dtype if out_dtype is not None else (self.mlp[0].weight.dtype if hasattr(self.mlp[0], "weight") else torch.bfloat16)
-        emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1).to(dt)
-        return self.mlp(emb).reshape(*shape, -1)
 
 
-class _BasilEmbedding(nn.Module):
-    def __init__(self, dim: int, vocab_size: int) -> None:
-        super().__init__()
-        self.embedding = nn.Parameter(torch.empty((vocab_size, dim)))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.embedding[x]
 
 
-class _BasilDiagonalWrite(nn.Module):
-    def __init__(self, dim: int) -> None:
-        super().__init__()
-        self.proj = nn.Linear(dim, dim, bias=False)
-        self.log_rate = nn.Parameter(torch.zeros(dim))
-        self.gate = nn.Parameter(torch.zeros(dim))
-
-    def forward(self, z: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        delta = F.softplus(self.gate)
-        alpha = torch.exp(-delta * torch.exp(self.log_rate))
-        return alpha * z + delta * self.proj(v)
 
 
-class _BasilLoopholeNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-5) -> None:
-        super().__init__()
-        self.dim = dim
-        self.eps = eps
-        self.weight = nn.Parameter(torch.zeros(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        with torch.amp.autocast("cuda", enabled=False):
-            return F.layer_norm(x, [self.dim], self.weight.to(x.dtype), None, self.eps)
 
 
-class _BasilBlock(nn.Module):
-    def __init__(self, dim: int, n_heads: int, cond_dim: int, mlp_ratio: int, adaLN: bool = True) -> None:
-        super().__init__()
-        self.n_heads = n_heads
-        self.adaLN = adaLN
-        self.norm1 = _BasilLayerNorm(dim)
-        self.attn_qkv = nn.Linear(dim, 3 * dim, bias=False)
-        self.attn_out = nn.Linear(dim, dim, bias=False)
-        self.norm2 = _BasilLayerNorm(dim)
-        self.mlp = nn.Sequential(
-            nn.Linear(dim, mlp_ratio * dim, bias=True),
-            nn.GELU(approximate="tanh"),
-            nn.Linear(mlp_ratio * dim, dim, bias=True),
-        )
-        if adaLN:
-            self.adaLN_modulation = nn.Linear(cond_dim, 6 * dim, bias=True)
-
-    def forward(self, x: torch.Tensor, cos_sin: tuple[torch.Tensor, torch.Tensor], c: torch.Tensor | None, attn_mask: torch.Tensor | None) -> torch.Tensor:
-        B, S, _ = x.shape
-        x_skip = x
-        x = self.norm1(x)
-        if self.adaLN and c is not None:
-            mod = self.adaLN_modulation(c)
-            chunks = mod.chunk(6, dim=-1) if mod.ndim == 3 else mod[:, None].chunk(6, dim=-1)
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = chunks
-            x = x * (1.0 + scale_msa) + shift_msa
-        qkv = self.attn_qkv(x).view(B, S, 3, self.n_heads, -1)
-        cos, sin = cos_sin
-        q1, q2 = qkv[:, :, 0].chunk(2, dim=-1)
-        k1, k2 = qkv[:, :, 1].chunk(2, dim=-1)
-        q = torch.cat([q1 * cos - q2 * sin, q1 * sin + q2 * cos], dim=-1).to(qkv.dtype)
-        k = torch.cat([k1 * cos - k2 * sin, k1 * sin + k2 * cos], dim=-1).to(qkv.dtype)
-        v = qkv[:, :, 2]
-        attn = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=attn_mask)
-        attn = attn.transpose(1, 2).reshape(B, S, -1)
-        if self.adaLN and c is not None:
-            x = x_skip + gate_msa * self.attn_out(attn)
-            x = x + gate_mlp * self.mlp(self.norm2(x) * (1.0 + scale_mlp) + shift_mlp)
-        else:
-            x = x_skip + self.attn_out(attn)
-            x = x + self.mlp(self.norm2(x))
-        return x
 
 
-class _BasilFinalNorm(nn.Module):
-    def __init__(self, dim: int, cond_dim: int, adaLN: bool = True) -> None:
-        super().__init__()
-        self.norm_final = _BasilLayerNorm(dim)
-        self.adaLN = adaLN
-        if adaLN:
-            self.adaLN_modulation = nn.Linear(cond_dim, 2 * dim, bias=True)
-
-    def forward(self, x: torch.Tensor, c: torch.Tensor | None) -> torch.Tensor:
-        x = self.norm_final(x)
-        if self.adaLN and c is not None:
-            mod = self.adaLN_modulation(c)
-            shift, scale = mod.chunk(2, dim=-1) if mod.ndim == 3 else mod[:, None].chunk(2, dim=-1)
-            x = x * (1.0 + scale) + shift
-        return x
 
 
-class _BasilBackbone(nn.Module):
-    def __init__(self, cfg: dict[str, Any]) -> None:
-        super().__init__()
-        dim = int(cfg["dim"])
-        n_layers = int(cfg["n_layers"])
-        n_heads = int(cfg["n_heads"])
-        cond_dim = int(cfg["cond_dim"])
-        mlp_ratio = int(cfg.get("mlp_ratio", 4))
-        adaLN = bool(cfg.get("adaLN", True))
-        vocab_size = int(cfg["vocab_size"])
-        self.hidden_size = dim
-        self.block_size = int(cfg.get("block_size", 32))
-        self.noise_eps = float(cfg.get("noise_eps", 1e-3))
-        self.loop_layers = list(cfg.get("loop_layers", []))
-        self.inference_loops = int(cfg.get("loop_inference_loops", 1))
-        self.loop_injection = cfg.get("loop_input_injection")
-        self.loop_state_init = cfg.get("loop_state_init", "input")
-
-        self.tok_embeddings = _BasilEmbedding(dim, vocab_size)
-        self.sigma_map = _BasilTimestepEmbedder(cond_dim) if adaLN else None
-        self.rotary_emb = _BasilRotary(dim // n_heads, base=int(cfg.get("rotary_base", 500000)))
-        self.layers = nn.ModuleDict({
-            str(i): _BasilBlock(dim, n_heads, cond_dim, mlp_ratio, adaLN=adaLN) for i in range(n_layers)
-        })
-        self.norm = _BasilFinalNorm(dim, cond_dim, adaLN=adaLN)
-        self.output = nn.Linear(dim, vocab_size, bias=False)
-        self.loophole_norm = _BasilLoopholeNorm(dim) if cfg.get("loophole", False) else None
-        self.loop_write = _BasilDiagonalWrite(dim) if (self.loop_layers and self.loop_injection) else None
-
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        t_noise: float | torch.Tensor,
-        s0_noise: torch.Tensor | None = None,
-        block_causal: bool = True,
-    ) -> torch.Tensor:
-        B, S = input_ids.shape
-        dev = input_ids.device
-        hidden = self.tok_embeddings(input_ids)
-        pos = torch.arange(S, device=dev).unsqueeze(0).expand(B, -1)
-        cos_sin = self.rotary_emb(pos, dtype=hidden.dtype)
-
-        # Log-linear schedule matching official Basil-1B: alpha_t = eps + (1-eps)*(1-t), sigma = -log(alpha_t)
-        t_val = torch.as_tensor(t_noise, device=dev, dtype=torch.float32)
-        if t_val.ndim == 0:
-            t_val = t_val.expand(B, S)
-        elif t_val.ndim == 1:
-            t_val = t_val[:, None].expand(B, S)
-        alpha_t = self.noise_eps + (1.0 - self.noise_eps) * (1.0 - t_val.clamp(0.0, 1.0))
-        sigma = -torch.log(alpha_t.clamp(min=1e-12))
-        base_cond = F.silu(self.sigma_map(sigma, out_dtype=hidden.dtype)) if self.sigma_map is not None else None
-
-        attn_mask = None
-        if block_causal:
-            idx = torch.arange(S, device=dev)
-            attn_mask = ((idx[:, None] // self.block_size) >= (idx[None, :] // self.block_size))[None, None]
-
-        # Build exact prelude -> K x loop_layers -> coda schedule
-        n_layers = len(self.layers)
-        if self.loop_layers:
-            ls, le = self.loop_layers[0], self.loop_layers[-1] + 1
-            schedule = (
-                [(i, None) for i in range(ls)]
-                + [(i, it) for it in range(self.inference_loops) for i in range(ls, le)]
-                + [(i, None) for i in range(le, n_layers)]
-            )
-        else:
-            schedule = [(i, None) for i in range(n_layers)]
-
-        write_src = hidden if self.loop_injection == "embed" else None
-        for idx_l, it in schedule:
-            if it is not None and self.loop_write is not None and idx_l == self.loop_layers[0]:
-                if write_src is None:
-                    write_src = hidden
-                if it == 0 and self.loop_state_init == "noise":
-                    if s0_noise is not None:
-                        hidden = s0_noise.to(device=dev, dtype=hidden.dtype)
-                    else:
-                        hidden = torch.randn_like(hidden) * (self.hidden_size ** -0.5)
-                hidden = self.loop_write(hidden, write_src)
-            hidden = self.layers[str(idx_l)](hidden, cos_sin, base_cond, attn_mask)
-
-        out = self.norm(hidden, base_cond)
-        return self.output(out)
 
 
-class BasilDuoDiTModel(nn.Module):
-    """Exact state-dict-compatible Basil-1B Looped Diffusion LM (`backbone.*`)."""
-
-    def __init__(self, cfg: dict[str, Any]) -> None:
-        super().__init__()
-        self.config = cfg
-        self.backbone = _BasilBackbone(cfg)
-
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        t_noise: float | torch.Tensor = 0.5,
-        s0_noise: torch.Tensor | None = None,
-        block_causal: bool = True,
-    ) -> torch.Tensor:
-        return self.backbone(input_ids, t_noise=t_noise, s0_noise=s0_noise, block_causal=block_causal)
 
 
-def load_basil_duodit(
-    model_dir: str | Path,
-    device: str | torch.device = "cuda",
-    dtype: torch.dtype = torch.bfloat16,
-    load_weights: bool = True,
-) -> BasilDuoDiTModel:
-    """Instantiate BasilDuoDiTModel matching `config.json` and optionally load BF16 `model.safetensors` strictly."""
-    mdir = Path(model_dir)
-    cfg = json.loads((mdir / "config.json").read_text(encoding="utf-8"))
-    model = BasilDuoDiTModel(cfg)
-    inv_freq_fp32 = None
-    if load_weights:
-        sd = st_load_file(str(mdir / "model.safetensors"), device="cpu")
-        inv_freq_fp32 = sd["backbone.rotary_emb.inv_freq"].float().clone()
-        model.load_state_dict(sd, strict=True)
-    else:
-        inv_freq_fp32 = model.backbone.rotary_emb.inv_freq.float().clone()
-    model.to(device=device, dtype=dtype)
-    model.backbone.rotary_emb.inv_freq.data = inv_freq_fp32.to(device=device, dtype=torch.float32)
-    model.eval()
-    return model
 

@@ -1,5 +1,5 @@
 """
-VerifOpt V7 — End-to-End Differentiable Compressed-Domain Logit-KLD Polish (`e2e_kld_polish.py`).
+VerifOpt — End-to-End Differentiable Compressed-Domain Logit-KLD Polish (`e2e_kld_polish.py`).
 
 Directly optimizes the ACTUAL UNMODIFIED GGML quantized blocks + continuous F32 `norm_w` parameters
 against reference model logits p_ref on Domain-Fair probes (< 5 GB VRAM, bit-exact 0.0 diff vs
@@ -141,7 +141,7 @@ def patch_fp16_scales_gpu_inplace(
     return_changed: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, bool]:
     """
-    V11 Zero-Copy In-Place GPU FP16 `(d, dmin)` Header Splicer (~0.3 ms for entire model vs 391 ms CPU!).
+     Zero-Copy In-Place GPU FP16 `(d, dmin)` Header Splicer (~0.3 ms for entire model vs 391 ms CPU!).
     Modifies ONLY the 2-byte FP16 `(d, dmin)` header slots of `u8_gpu` in-place; 100% bit-exact match
     to `patch_fp16_scales_bytes` and `0.0e+00` diff vs `gguf.quants.dequantize`!
     """
@@ -180,7 +180,7 @@ def _contract_gw_to_scale_grads(
     """
     Exact zero-unpack STE gradient contraction from weight gradient `G_W` (O_s, I) to multiplicative
     scale gradients `(g_delta_d, g_delta_dmin)` on CPU.
-    V11 accepts a pre-uploaded GPU `u8` tensor (`raw: torch.Tensor`) directly — eliminating the
+     accepts a pre-uploaded GPU `u8` tensor (`raw: torch.Tensor`) directly — eliminating the
     384x * 180 MB = 69 GB CPU->GPU transfer bottleneck in tied LM-head Phase B!
     """
     dev = G_W.device
@@ -417,7 +417,7 @@ def optimize_joint_norms_and_scales_e2e(
         eff = g_init_eff[k] * (1.0 + d_t)
         return (eff - topo.norm_offset) if topo.norm_offset != 0.0 else eff
 
-    # V11 GPU-Resident Quantized Buffer & GPU Base Scales (ZERO WDDM VRAM Spill!):
+    #  GPU-Resident Quantized Buffer & GPU Base Scales (ZERO WDDM VRAM Spill!):
     # Uploads ALL quantized tensors ONCE to GPU (~1.0-1.4 GiB for 1.7B-2.6B; auto-disables if > 4.5 GiB!)
     # and patches ONLY 2-byte FP16 (d, dmin) headers in-place on GPU (~0.3 ms vs 391 ms CPU!).
     # Keeps `dequant_cache_max_bytes = 0` so VRAM stays <= 7 GiB and Windows WDDM never spills to PCIe RAM!
@@ -521,14 +521,14 @@ def optimize_joint_norms_and_scales_e2e(
     rope_freqs = reader0.read_fp32("rope_freqs.weight", device) if fwd_cfg["has_rope_freqs"] else None
     rope_cache: dict[tuple[bool, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
-    # V11 Reference Cache (Why3 Module 29 `e2e_ref_cache_invariance`): upload w_lm_ref & hr_val ONCE!
+    #  Reference Cache (Why3 Module 29 `e2e_ref_cache_invariance`): upload w_lm_ref & hr_val ONCE!
     cached_val_ref = build_cached_val_ref(
         topo, val_chunks, ref_val_h_cpu, ref_out_nw_cpu, ref_reader=ref_reader, device=device,
     )
     w_lm_ref_gpu = cached_val_ref["w_lm_ref_gpu"]
     out_nw_ref_gpu = ref_out_nw_cpu.to(device=device, dtype=torch.float32) if ref_out_nw_cpu is not None else None
 
-    # V11 Two-Stage Exact Armijo Screen: screen inner line-search trials on an 8-seq script-balanced
+    #  Two-Stage Exact Armijo Screen: screen inner line-search trials on an 8-seq script-balanced
     # half-slice of `val_chunks` (2x faster!) and verify EVERY winning candidate on ALL 16 `val_chunks`
     # so the commit acceptance gate remains 100% EXACT on held-out val!
     use_armijo_screen = bool(val_chunks.shape[0] >= 12 and (n_c * max(topo.n_layers, 1) * T * D * 4) > (128 * 1024 * 1024))
@@ -562,7 +562,7 @@ def optimize_joint_norms_and_scales_e2e(
     best_ddm_snap = {k: (v.clone() if v is not None else None) for k, v in delta_dm.items()}
     step_logs: list[dict[str, Any]] = []
 
-    # V11 VRAM/RAM-adaptive layer checkpoints: exact FP32 for tiny synthetic tests (<= 128 MB),
+    #  VRAM/RAM-adaptive layer checkpoints: exact FP32 for tiny synthetic tests (<= 128 MB),
     # compact BF16 for real 1.7B-70B models (halves RAM/PCIe & prevents Windows pagefile thrash!).
     e2e_ckpt_fp32 = (n_c * max(topo.n_layers, 1) * T * D * 4) <= (128 * 1024 * 1024)
     bytes_per_seq_ckpt = max(topo.n_layers, 1) * T * D * (4 if e2e_ckpt_fp32 else 2)
@@ -628,7 +628,7 @@ def optimize_joint_norms_and_scales_e2e(
                 del X
 
             # Phase B: Exact Logits KL + Output Norm + Hoisted LM-Head Scale Gradients
-            # V11 accumulates `gw_lm` once across all `nb` seqs (when <= 1.2 GB) so `_contract_gw_to_scale_grads`
+            #  accumulates `gw_lm` once across all `nb` seqs (when <= 1.2 GB) so `_contract_gw_to_scale_grads`
             # runs ONCE per step instead of 24x4 = 96x per step!
             G_cur_cpu = torch.empty((nb, T, D), dtype=torch.float32)
             w_lm = reader.read_fp32(lm_key, device)
@@ -1147,7 +1147,7 @@ def optimize_joint_norms_and_scales_e2e(
             "mult_used": chosen_mult,
             "improved": improved,
         })
-        # V11 Non-Redundant Convergence Gate:
+        #  Non-Redundant Convergence Gate:
         # 1. If full Armijo backtracking (down to 0.04x/0.15x + decoupled norm/scale) failed on the current
         #    gradient, reverting & zeroing Adam would recompute the EXACT same gradient -> stop immediately!
         # 2. On large real models (`not e2e_ckpt_fp32`), stop once relative step gain < 0.1% (converged!).
@@ -1375,7 +1375,7 @@ def apply_code_flips_gpu_u8(
     new_codes: torch.Tensor,
 ) -> torch.Tensor:
     """
-    V11 Zero-D2H GPU Code Flipper: clones `u8_src` on GPU and applies sparse integer code flips
+     Zero-D2H GPU Code Flipper: clones `u8_src` on GPU and applies sparse integer code flips
     BIT-EXACTLY (0.0 diff vs `gguf.quants.dequantize`, preserving all FP16 headers verbatim!).
     """
     if flat_idx.numel() == 0:

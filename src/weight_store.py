@@ -1,5 +1,5 @@
 """
-VerifOpt V3 — Universal Format-Agnostic Streaming Weight Adapter (`WeightStore`).
+VerifOpt — Universal Format-Agnostic Streaming Weight Adapter (`WeightStore`).
 
 Backends (all O(1)-layer streaming, zero forced extra dependencies):
   1. GGUFWeightStore       — <2 ms fast binary GGUF v2/v3 indexer (skips tokenizer vocab!),
@@ -203,7 +203,7 @@ def fast_index_gguf(path: str | Path) -> FastGGUFIndex:
     )
 
 
-def load_imatrix_v3(imatrix_path: str | Path | None, device: str = "cuda") -> dict[str, torch.Tensor]:
+def load_imatrix(imatrix_path: str | Path | None, device: str = "cuda") -> dict[str, torch.Tensor]:
     """
     Fast, NaN-safe, MoE-per-expert-counts-aware imatrix loader (fixes B17!).
     For 1D dense entries: returns (in_dim,). For 2D MoE entries (n_exp, in_dim): divides each expert by counts[e]!
@@ -392,7 +392,7 @@ class GGUFWeightStore:
 
     def enable_gpu_cache(self, max_cache_gib: float = 9.0) -> bool:
         """
-        V11 VRAM-adaptive lossless GPU raw-tensor cache: keeps native BF16/F16/F32/quantized bytes
+         VRAM-adaptive lossless GPU raw-tensor cache: keeps native BF16/F16/F32/quantized bytes
         resident on GPU when total model bytes <= `max_cache_gib`, eliminating 5-18x repeated disk
         reads across Stage 0A -> Fisher -> Pass 1 -> Pass 2 (auto-disabled for 32B-70B streaming!).
         """
@@ -460,7 +460,7 @@ class GGUFWeightStore:
         return self._file.read(sp.byte_len)
 
     def read_tensor_native(self, name: str, device: str = "cuda") -> torch.Tensor:
-        """Read unquantized tensor in its native storage dtype (BF16/F16/F32) via pinned zero-copy H2D (or V11 GPU cache!)."""
+        """Read unquantized tensor in its native storage dtype (BF16/F16/F32) via pinned zero-copy H2D (or  GPU cache!)."""
         if self._gpu_cache_enabled and str(device).startswith("cuda"):
             entry = self._gpu_cache.get(name)
             if entry is not None:

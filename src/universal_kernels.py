@@ -1,5 +1,5 @@
 """
-VerifOpt V13 — Universal Modality-Agnostic Strict IEEE-754 Kernel Library (`universal_kernels.py`).
+VerifOpt — Universal Modality-Agnostic Strict IEEE-754 Kernel Library (`universal_kernels.py`).
 
 Serves ANY modality (LLM, Diffusion Image DiT/UNet, Diffusion LM, 3DGS, robotics/geometry)
 with zero GGUF dependency:

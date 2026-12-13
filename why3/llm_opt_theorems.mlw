@@ -2135,7 +2135,7 @@ module AlgebraicFusionRules
   function norm_lin_fused (w gamma x_u: vec) (off: real) (i: int) : real =
     (w i *. (gamma i +. off)) *. x_u i
 
-  (* 11a. Pre-Norm Scale Absorption into Linear Weight (standard & Gemma 1+w!) *)
+  (* 11a. Pre-Norm Scale Absorption into Linear Weight (standard & offset 1+w!) *)
   let lemma norm_linear_fusion_exact (w gamma x_u: vec) (off: real) (d: int)
     requires { 0 <= d }
     ensures  { sum_f (norm_lin_fused w gamma x_u off) 0 d =

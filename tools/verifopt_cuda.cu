@@ -1,5 +1,5 @@
 /*
- * VerifOpt V11 — Production IEEE-754 Fused CUDA Kernel Library (`verifopt_cuda.cu`)
+ * VerifOpt — Production IEEE-754 Fused CUDA Kernel Library (`verifopt_cuda.cu`)
  *
  * STRICT IEEE-754 PARITY RULE:
  *   MUST be compiled WITHOUT `--use_fast_math`!
@@ -964,7 +964,7 @@ VO_EXPORT int verifopt_fused_iq3_4d_argmax(
 }
 
 /* =========================================================================
- * V11.2 Fused Super-Block Fitters & Sub-Scale / 32-Blk Coupled CD/LDLQ
+ * .2 Fused Super-Block Fitters & Sub-Scale / 32-Blk Coupled CD/LDLQ
  * Strictly IEEE-754 (NO --use_fast_math), 1 warp = 1 superblock / 1 row!
  * ========================================================================= */
 
@@ -2266,7 +2266,7 @@ __global__ void k_fused_32blk_cd_sweep_256(
     }
 }
 
-/* ---------------- C ABI Exports for V11.2 Kernels ---------------- */
+/* ---------------- C ABI Exports for .2 Kernels ---------------- */
 VO_EXPORT int verifopt_fused_fit_qkx2_256(
     const float* W_in, const float* imp_in,
     float* d_out, float* dmin_out, int32_t* sc_out, int32_t* mn_out,
@@ -2376,7 +2376,7 @@ VO_EXPORT int verifopt_fused_32blk_cd_sweep_256(
 }
 
 /* =========================================================================
- * VerifOpt V13 Universal Modality-Agnostic Strict IEEE-754 Kernels (ABI 1200)
+ * VerifOpt Universal Modality-Agnostic Strict IEEE-754 Kernels (ABI 1200)
  *   - vopt_generic_block_quant_affine_f32
  *   - vopt_generic_block_ldlq_affine_f32
  *   - vopt_generic_morton3d_u64

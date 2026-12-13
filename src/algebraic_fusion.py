@@ -1,5 +1,5 @@
 """
-VerifOpt V5 — Algebraic Fusion & Structural Cleanup Engine (`algebraic_fusion.py`).
+VerifOpt — Algebraic Fusion & Structural Cleanup Engine (`algebraic_fusion.py`).
 
 Lossless algebraic cleanups preserving 100% unmodified tensor shapes by default:
   1. Pre-Norm Scale Absorption: folds gamma_l into W_in <- W_in diag(gamma_l) (gamma'_l = 1)
@@ -20,7 +20,7 @@ from typing import Any
 import torch
 
 from arch_graph import ArchGraph
-from verif_opt_v3 import _extract_fields
+from verif_opt import _extract_fields
 from weight_store import GGUFWeightStore, _execution_order_key
 
 
@@ -79,96 +79,6 @@ def transform_linear_bias(
     return b
 
 
-@torch.no_grad()
-def scrub_float_subnormals(
-    w_native: torch.Tensor,
-    dtype_str: str,
-    sibling_div: torch.Tensor | None = None,
-    sibling_dtype_str: str | None = None,
-    axis: int = 1,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, dict[str, Any]]:
-    """
-    Detect BF16/F16/F32 subnormal weights (exp == 0, mant != 0) and shift affected channels upward
-    by exact power-of-two 2^k (compensating sibling by 2^{-k}) at 0 mathematical error!
-    If a channel has both subnormal and near-max normal values preventing safe upward shift, leaves k=0
-    and reports it honestly in `stats['unscrubbed_channels']`.
-    """
-    if dtype_str not in ("BF16", "F16", "F32"):
-        dim = w_native.shape[axis] if w_native.ndim >= 2 else w_native.numel()
-        return w_native, sibling_div, torch.zeros(dim, device=w_native.device, dtype=torch.int32), {
-            "n_subnormal_elems": 0, "n_scrubbed_channels": 0, "unscrubbed_channels": 0,
-        }
-
-    _, exps, mant, emax, _ = _extract_fields(w_native, dtype_str)
-    is_sub = (exps == 0) & (mant != 0)
-    n_sub = int(is_sub.sum().item())
-    dim = w_native.shape[axis] if w_native.ndim >= 2 else w_native.numel()
-    k_vec = torch.zeros(dim, device=w_native.device, dtype=torch.int32)
-    if n_sub == 0:
-        return w_native, sibling_div, k_vec, {
-            "n_subnormal_elems": 0, "n_scrubbed_channels": 0, "unscrubbed_channels": 0,
-        }
-
-    # Required upward Po2 shift k > 0 to promote subnormals to normal:
-    # BF16 has 7 mantissa bits -> max shift 7; F16 has 10 -> max shift 10; F32 has 23 -> max shift 23.
-    mant_bits = 7 if dtype_str == "BF16" else (10 if dtype_str == "F16" else 23)
-    reduce_dim = (0 if axis == 1 else 1) if w_native.ndim >= 2 else None
-
-    # Compute minimum mantissa bit position per channel where subnormal occurs
-    # shift needed = mant_bits - floor(log2(mant)) <= mant_bits
-    min_mant_sub = torch.where(is_sub, mant, torch.full_like(mant, 1 << mant_bits))
-    if reduce_dim is not None:
-        ch_has_sub = is_sub.any(dim=reduce_dim)
-        ch_min_mant = min_mant_sub.amin(dim=reduce_dim)
-        ch_max_exp = torch.where(exps <= emax, exps, torch.zeros_like(exps)).amax(dim=reduce_dim)
-    else:
-        ch_has_sub = is_sub
-        ch_min_mant = min_mant_sub
-        ch_max_exp = exps
-
-    # Exact shift k_req = mant_bits - floor(log2(ch_min_mant)) for subnormal channels
-    k_req = torch.where(
-        ch_has_sub,
-        (mant_bits - torch.floor(torch.log2(ch_min_mant.clamp(min=1).float())).to(torch.int32)).clamp(min=1, max=mant_bits),
-        torch.zeros_like(ch_min_mant),
-    )
-
-    # Verify upward shift k_req does not overflow w_native nor underflow sibling_div!
-    safe = (ch_max_exp + k_req) <= emax
-    if sibling_div is not None and sibling_dtype_str in ("BF16", "F16", "F32"):
-        _, s_exps, _, s_emax, _ = _extract_fields(sibling_div, sibling_dtype_str)
-        s_norm = (s_exps >= 1) & (s_exps <= s_emax)
-        if sibling_div.ndim == 1:
-            s_min_e = torch.where(s_norm, s_exps, torch.full_like(s_exps, s_emax))
-        else:
-            s_red = 1 if axis == 1 else 0
-            s_min_e = torch.where(s_norm, s_exps, torch.full_like(s_exps, s_emax)).amin(dim=s_red)
-        safe = safe & ((s_min_e - k_req) >= 1)
-
-    k_vec = torch.where(ch_has_sub & safe, k_req, torch.zeros_like(k_req))
-    n_scrub = int((k_vec > 0).sum().item())
-    n_unscrub = int((ch_has_sub & ~safe).sum().item())
-    if n_scrub == 0:
-        return w_native, sibling_div, k_vec, {
-            "n_subnormal_elems": n_sub, "n_scrubbed_channels": 0, "unscrubbed_channels": n_unscrub,
-        }
-
-    s_mul = torch.pow(2.0, k_vec.float())
-    if w_native.ndim >= 2:
-        w_new = (w_native.float() * (s_mul[None, :] if axis == 1 else s_mul[:, None])).to(w_native.dtype)
-    else:
-        w_new = (w_native.float() * s_mul).to(w_native.dtype)
-
-    sib_new = sibling_div
-    if sibling_div is not None:
-        if sibling_div.ndim == 1:
-            sib_new = (sibling_div.float() / s_mul).to(sibling_div.dtype)
-        else:
-            sib_new = (sibling_div.float() / (s_mul[:, None] if axis == 1 else s_mul[None, :])).to(sibling_div.dtype)
-
-    return w_new, sib_new, k_vec, {
-        "n_subnormal_elems": n_sub, "n_scrubbed_channels": n_scrub, "unscrubbed_channels": n_unscrub,
-    }
 
 
 @torch.no_grad()
@@ -206,7 +116,7 @@ def detect_swiglu_redundancy(
     zero_indices = zero_pos.cpu().tolist() if zero_pos.numel() > 0 else []
 
     # Fast O(I_ff log I_ff) exact/near-exact gate-row hash bucket detection for collinear pairs!
-    # V11 TwoProjCollinearFilterSound (Why3 Module 28): 2 independent projections directly on `wg`
+    #  TwoProjCollinearFilterSound (Why3 Module 28): 2 independent projections directly on `wg`
     # (avoiding 126 MB g_alive/u_alive copies!) eliminate colliding random pairs with ZERO false negatives!
     n_alive = I_ff - len(zero_indices)
     merge_pairs: list[tuple[int, int, float]] = []  # (keep_i, drop_j, scale_c)
@@ -311,79 +221,6 @@ def fold_redundant_swiglu_neurons(
     return wg_f, wu_f, wd_f, bg_f, bu_f, info
 
 
-@torch.no_grad()
-def audit_model_structural_redundancy(
-    store: GGUFWeightStore,
-    graph: ArchGraph,
-    device: str = "cuda",
-) -> dict[str, Any]:
-    """
-    Non-destructive full-model structural audit (preserves 100% unmodified tensor shapes):
-      - Scans every SwiGLU FFN for exact-zero & collinear-duplicate neurons.
-      - Scans every 2D linear weight for exact-zero input/output channels & BF16/F16 subnormals.
-      - Reports exact counts & provable FLOP savings.
-    """
-    specs = store.specs()
-    total_ffn_neurons = 0
-    total_zero_neurons = 0
-    total_collinear_pairs = 0
-    total_linear_zero_rows = 0
-    total_linear_zero_cols = 0
-    total_subnormals = 0
-    per_layer_ffn: list[dict[str, Any]] = []
-
-    for u in graph.swiglu_units:
-        if u.is_moe_3d:
-            continue
-        if u.fused_gate_up_key:
-            gu = store.read_tensor_fp32(u.fused_gate_up_key, device=device)
-            hs = gu.shape[0] // 2
-            wg, wu = gu[:hs], gu[hs:]
-        else:
-            wg = store.read_tensor_fp32(u.gate_key, device=device)
-            wu = store.read_tensor_fp32(u.up_key, device=device)
-        wd = store.read_tensor_fp32(u.down_key, device=device)
-        bg = store.read_tensor_fp32(u.gate_bias, device=device) if u.gate_bias else None
-        bu = store.read_tensor_fp32(u.up_bias, device=device) if u.up_bias else None
-        det = detect_swiglu_redundancy(wg, wu, wd, b_gate=bg, b_up=bu)
-        total_ffn_neurons += det["intermediate_dim"]
-        total_zero_neurons += det["n_zero_neurons"]
-        total_collinear_pairs += det["n_collinear_pairs"]
-        if det["n_eliminable_neurons"] > 0:
-            per_layer_ffn.append({
-                "layer": u.layer_id,
-                "zero_neurons": det["n_zero_neurons"],
-                "collinear_pairs": det["n_collinear_pairs"],
-            })
-        del wg, wu, wd, bg, bu
-
-    for name, sp in specs.items():
-        if len(sp.shape) < 2:
-            continue
-        if sp.is_float_unquantized:
-            wn = store.read_tensor_native(name, device=device)
-            _, exps, mant, _, _ = _extract_fields(wn, sp.dtype)
-            total_subnormals += int(((exps == 0) & (mant != 0)).sum().item())
-            wf = wn.float()
-            del wn
-        else:
-            wf = store.read_tensor_fp32(name, device=device)
-        w2d = wf.reshape(-1, wf.shape[-1])
-        total_linear_zero_rows += int((w2d.abs().amax(dim=1) == 0.0).sum().item())
-        total_linear_zero_cols += int((w2d.abs().amax(dim=0) == 0.0).sum().item())
-        del wf
-
-    n_elim = total_zero_neurons + total_collinear_pairs
-    return {
-        "total_ffn_neurons": total_ffn_neurons,
-        "exact_zero_ffn_neurons": total_zero_neurons,
-        "collinear_duplicate_ffn_pairs": total_collinear_pairs,
-        "provable_ffn_flop_saving_pct": round(100.0 * n_elim / max(total_ffn_neurons, 1), 4),
-        "linear_exact_zero_rows": total_linear_zero_rows,
-        "linear_exact_zero_cols": total_linear_zero_cols,
-        "float_subnormal_elems": total_subnormals,
-        "affected_ffn_layers": per_layer_ffn,
-    }
 
 
 def verify_gguf_execution_layout(gguf_path: str | Any, expected_alignment: int = 256) -> dict[str, Any]:

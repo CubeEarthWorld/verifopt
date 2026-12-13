@@ -1,5 +1,5 @@
 """
-VerifOpt V11 — Formally Verified Mathematical & Systems Speedups (`fast_math_opt.py`).
+VerifOpt — Formally Verified Mathematical & Systems Speedups (`fast_math_opt.py`).
 
 Every algebraic reduction implemented here is formally proved in Why3 (`why3/llm_opt_theorems.mlw`):
   1. `reversed_cholesky_u_inv` & `batched_reversed_cholesky_u_inv` (Module 24 `ReversedCholeskyExactIdentity`):
@@ -247,28 +247,6 @@ def exact_6scalar_gram_refit_affine(
     return dc_f16.unsqueeze(-1), mc_f16.unsqueeze(-1), dL
 
 
-@torch.no_grad()
-def exact_3scalar_gram_refit_single(
-    U: torch.Tensor,
-    w_pre: torch.Tensor,
-    H_sym: torch.Tensor,
-    d_cur: torch.Tensor,
-    c0_pre: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Exact 3-scalar sufficient-statistics single-scale `d_f16` refit (Q6_K, IQ4_XS, Q8_0, Q4_0, IQ4_NL).
-    Why3 Module 26 `single_scale_gram_3scalar_exact`:
-      L(d) = d^2 * a11 - 2*d*b1 + c0
-    """
-    UH = U @ H_sym
-    a11 = (UH * U).sum(dim=-1)
-    b1 = (UH * w_pre).sum(dim=-1)
-    c0 = c0_pre if c0_pre is not None else ((w_pre @ H_sym) * w_pre).sum(dim=-1)
-    d_star = torch.where(a11 > 1e-24, b1 / a11.clamp(min=1e-24), d_cur.squeeze(-1))
-    dc_f16 = torch.nan_to_num(d_star, nan=0.0, posinf=65504.0, neginf=-65504.0).clamp(-65504.0, 65504.0).to(torch.float16)
-    dc = dc_f16.float()
-    l_cand = (dc * dc) * a11 - 2.0 * dc * b1 + c0
-    return dc_f16.unsqueeze(-1), l_cand, c0
 
 
 # ---------------------------------------------------------------------------
