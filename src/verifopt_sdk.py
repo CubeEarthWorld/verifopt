@@ -68,10 +68,10 @@ from weight_store import (
 from why3_cert import _resolve_rust_checker, verify_disk_exact_rust, verify_disk_quant_rust
 
 PRODUCT_NAME = "VerifOpt"
-SDK_VERSION = "0.1.0"
+SDK_VERSION = "0.2.0"
 
-# Updated from full Why3 Z3 verification logs (`results/why3_universal_theorems.log`, `results/why3_universal_audit.log`)
-WHY3_THEOREMS_VALID = 1917
+# Updated from full Why3 Z3 verification logs (incl. Module 37 FairDynamicParetoQuantV02)
+WHY3_THEOREMS_VALID = 1932
 WHY3_AUDIT_VALID = 140
 WHY3_TOTAL_VALID = WHY3_THEOREMS_VALID + WHY3_AUDIT_VALID
 WHY3_AXIOMS = 0

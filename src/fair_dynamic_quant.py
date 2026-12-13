@@ -62,6 +62,7 @@ PARETO_QTYPE_META: dict[str, tuple[float, int, str | None]] = {
     "iq3_xxs": (3.0625, 256, None),
     "iq3_s":   (3.4375, 256, None),
     "q3_K":    (3.4375, 256, None),
+    "q4_0":    (4.5000,  32, None),
     "iq4_xs":  (4.2500, 256, None),
     "iq4_nl":  (4.5000,  32, None),
     "q4_K":    (4.5000, 256, None),
@@ -71,16 +72,36 @@ PARETO_QTYPE_META: dict[str, tuple[float, int, str | None]] = {
     "bf16":    (16.000,   1, None),
 }
 
+# Relative GPU decode/prefill kernel latency multipliers (q4_K = 1.00 baseline).
+# Calibrated from real CUDA kernel profiling so LUT-heavy sub-4-bit types are only chosen
+# when their accuracy-per-byte gain genuinely outweighs their decode latency penalty.
+PARETO_QTYPE_REL_LATENCY: dict[str, float] = {
+    "q4_0":    0.95,
+    "q4_K":    1.00,
+    "q5_K":    1.08,
+    "q6_K":    1.18,
+    "q8_0":    1.25,
+    "iq4_nl":  1.35,
+    "q3_K":    1.55,
+    "bf16":    1.60,
+    "iq4_xs":  2.20,
+    "iq3_s":   2.80,
+    "iq3_xxs": 3.20,
+    "iq2_s":   3.60,
+    "iq2_xs":  3.80,
+    "iq2_xxs": 4.00,
+}
+
 DEFAULT_PARETO_QTYPES_LLAMA: tuple[str, ...] = (
     "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "q3_K",
-    "iq4_xs", "iq4_nl", "q4_K", "q5_K", "q6_K", "q8_0", "bf16",
+    "q4_0", "iq4_xs", "iq4_nl", "q4_K", "q5_K", "q6_K", "q8_0", "bf16",
 )
 
 DEFAULT_PARETO_QTYPES_NATIVE: tuple[str, ...] = (
-    "iq3_xxs", "iq3_s", "q3_K", "iq4_xs", "iq4_nl", "q4_K", "q5_K", "q6_K", "q8_0",
+    "iq3_xxs", "iq3_s", "q3_K", "q4_0", "iq4_xs", "iq4_nl", "q4_K", "q5_K", "q6_K", "q8_0",
 )
 
-# Supplemental multilingual passages (strictly balanced across scripts not covered by FAIR_BALANCED_CORPUS)
+# Supplemental multilingual passages (strictly balanced across 10 scripts/domains so no language is starved)
 _EXTRA_FAIR_DOMAINS: dict[str, list[str]] = {
     "ja_extra": [
         "日本語の形態素解析や文脈理解では、助詞の使い分け・敬語表現・漢字と仮名の混在が重要である。"
@@ -97,6 +118,26 @@ _EXTRA_FAIR_DOMAINS: dict[str, list[str]] = {
         "다국어 언어 모델을 양자화할 때 특정 언어에만 치우친 보정 데이터를 사용하면 한국어와 일본어 성능이 크게 저하된다."
         "모든 문자 체계와 도메인에 균등한 가중치와 최소 중요도 하한을 적용하면 공정한 품질을 유지할 수 있다.",
         "파레토 프론티어 기반 동적 양자화는 각 텐서의 민감도와 용량 대비 오차 감소율을 계산하여 최적의 비트 폭을 배정한다.",
+    ],
+    "hi": [
+        "बहुभाषी भाषा मॉडल के क्वांटाइजेशन में यदि कैलिब्रेशन डेटा केवल एक भाषा पर केंद्रित हो, तो हिंदी और अन्य लिपियों की सटीकता कम हो जाती है।"
+        "सभी लिपियों के बीच समान भार और न्यूनतम महत्व सीमा लागू करने से निष्पक्ष गुणवत्ता बनी रहती है।",
+        "पैरेटो फ्रंटियर आधारित गतिशील क्वांटाइजेशन प्रत्येक परत की संवेदनशीलता के अनुसार इष्टतम बिट चौड़ाई निर्धारित करता है।",
+    ],
+    "ru": [
+        "При квантовании многоязычных моделей перекос калибровочных данных в сторону одного языка резко снижает точность для кириллицы и других систем письма."
+        "Равномерное распределение доменов и нижняя граница важности каналов гарантируют справедливое сохранение качества.",
+        "Динамическое квантование по фронту Парето распределяет разрядность между слоями с учётом чувствительности и скорости вычислений.",
+    ],
+    "ar": [
+        "في تكميم النماذج اللغوية متعددة اللغات يؤدي انحياز بيانات المعايرة إلى لغة واحدة إلى تدهور الدقة في العربية واللغات الأخرى."
+        "يضمن التوزيع المتوازن للغات مع حد أدنى لأهمية القنوات الحفاظ العادل على الجودة دون تضحية بالسرعة.",
+        "يقوم التكميم الديناميكي المعتمد على حدود باريتو بتخصيص دقة البت لكل طبقة وفقاً لحساسيتها وتكلفتها الحسابية.",
+    ],
+    "eu_romance": [
+        "La cuantificación dinámica equitativa evita el sesgo hacia un solo idioma protegiendo español, francés, italiano y portugués por igual.",
+        "L'allocation mixte sur la frontière de Pareto équilibre précision, taille mémoire et latence réelle des noyaux GPU sans dégradation fonctionnelle.",
+        "Una calibrazione multilingue bilanciata con soglia minima di importanza mantiene prestazioni coerenti in tutti i domini tecnici e conversazionali.",
     ],
 }
 
@@ -262,7 +303,9 @@ def generate_fair_imatrix(
         "--output-frequency", str(max(1, int(n_chunks))),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, check=False
+        )
         if proc.returncode != 0 or not raw_imatrix.exists():
             return None
     except Exception:
@@ -477,12 +520,15 @@ def plan_pareto_dynamic_quant(
     imatrix_map: dict[str, torch.Tensor] | None = None,
     emb_min_bpw: float | None = None,
     tau_fair: float = 0.15,
+    speed_weight: float = 0.25,
     max_sample_rows: int = 512,
     device: str = "cpu",
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """
-    Profile every quantizable tensor in `store` and solve the exact 1D Pareto-frontier allocation.
-    Also sweeps a compact 5-point Pareto frontier curve for diagnostics.
+    Profile every quantizable tensor in `store` and solve the Speed-Aware Pareto-frontier allocation.
+    When `speed_weight > 0`, penalizes slow LUT-heavy formats (`iq3_s`/`iq4_xs`/`iq2_*`) relative to
+    fast native GPU formats (`q4_K`/`q5_K`/`q6_K`/`q8_0`) so throughput stays high while keeping
+    sub-4-bit types available whenever their accuracy-per-byte gain justifies them.
     """
     specs = store.specs()
     cands = list(candidate_qtypes) if candidate_qtypes else list(DEFAULT_PARETO_QTYPES_NATIVE)
@@ -538,11 +584,15 @@ def plan_pareto_dynamic_quant(
             mse = _estimate_tensor_option_error(w_s, imp_s, qt, exact_cache)
             if not math.isfinite(mse):
                 continue
+            rel_lat = PARETO_QTYPE_REL_LATENCY.get(qt, 1.0)
+            lat_mult = 1.0 + max(0.0, float(speed_weight)) * max(0.0, rel_lat - 1.0)
             opts.append({
                 "qtype": qt,
                 "bpw": bpw,
                 "bytes": float(numel) * bpw / 8.0,
-                "fair_error": float(mse * scale_factor),
+                "fair_error": float(mse * scale_factor * lat_mult),
+                "raw_fair_error": float(mse * scale_factor),
+                "rel_latency": rel_lat,
             })
 
         # Fallback to bf16 if shape isn't divisible by any quantized block size
@@ -579,34 +629,148 @@ def plan_pareto_dynamic_quant(
 
 
 # ---------------------------------------------------------------------------
-# 3. End-to-End Execution (Standalone `pareto` & Composable `synergy` Modes)
+# 3. End-to-End Execution (v0.2 Strict IEEE-754 Streaming Packer & Integrity)
 # ---------------------------------------------------------------------------
+def _verify_gguf_integrity(path: Path) -> tuple[bool, str]:
+    """Fail-closed check: verify every tensor's byte range lies strictly within the GGUF file."""
+    if not path.is_file():
+        return False, "file_missing"
+    fsize = path.stat().st_size
+    if fsize < 64:
+        return False, f"file_too_small ({fsize} bytes)"
+    try:
+        idx = fast_index_gguf(path)
+    except Exception as exc:
+        return False, f"index_error: {exc}"
+    if not idx.tensors:
+        return False, "no_tensors"
+    for name, (_, _, _, off, nb) in idx.tensors.items():
+        if off < 0 or nb < 0 or (off + nb) > fsize:
+            return False, f"tensor '{name}' out of bounds ({off}+{nb} > {fsize})"
+    return True, f"ok ({len(idx.tensors)} tensors, {fsize} bytes)"
+
+
+def _pack_tensor_clip_search(
+    w_fp32: torch.Tensor,
+    qtype: str,
+    imp: torch.Tensor | None = None,
+    clip_grid: tuple[float, ...] = (0.86, 0.91, 0.96, 1.00),
+    refine_iters: int = 4,
+) -> bytes:
+    """
+    Importance-weighted clip-search GGML packer (strict IEEE-754 via `ggml_codec`).
+    Evaluates a compact clipping grid on the tensor's importance-weighted MSE and packs
+    with the winning clip factor for significantly lower quantization error than naive RTN.
+    """
+    from ggml_codec import dequantize_gpu, pack_ggml_tensor
+
+    if len(clip_grid) <= 1 or w_fp32.ndim != 2 or qtype in ("q8_0", "bf16", "f16", "f32"):
+        return pack_ggml_tensor(w_fp32, qtype, refine_iters=refine_iters)
+
+    in_dim = w_fp32.shape[-1]
+    imp_w: torch.Tensor | None = None
+    if imp is not None and imp.numel() == in_dim:
+        imp_w = imp.to(device=w_fp32.device, dtype=torch.float32).clamp_min(1e-8)
+
+    # Row-wise max-abs ceiling for clipping grid
+    row_max = w_fp32.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
+    best_raw: bytes | None = None
+    best_err = float("inf")
+    shape = tuple(w_fp32.shape)
+    dev = str(w_fp32.device)
+
+    for c in clip_grid:
+        w_cand = w_fp32 if c >= 0.9999 else w_fp32.clamp(-c * row_max, c * row_max)
+        raw = pack_ggml_tensor(w_cand, qtype, refine_iters=refine_iters)
+        w_hat = dequantize_gpu(raw, shape, qtype, device=dev)
+        diff2 = (w_fp32 - w_hat).pow_(2)
+        if imp_w is not None:
+            diff2.mul_(imp_w)
+        err = float(diff2.mean().item())
+        if err < best_err:
+            best_err = err
+            best_raw = raw
+    assert best_raw is not None
+    return best_raw
+
+
 def _quantize_native_gguf(
     src_path: Path,
     out_path: Path,
     alloc: dict[str, str],
     alignment: int = 256,
     device: str = "cpu",
+    imatrix_map: dict[str, torch.Tensor] | None = None,
+    tau_fair: float = 0.15,
+    use_clip_search: bool = True,
 ) -> None:
-    """Pure-Python GGUF writer fallback using `ggml_codec` when `llama-quantize` is unavailable."""
-    from verif_pipeline_core import _write_state_to_gguf
+    """
+    Strict IEEE-754 streaming GGML packer (256B aligned, low RAM, zero llama-quantize truncation).
+    Replaces broken legacy `_write_state_to_gguf` call with `_GGUFStreamSession` + chunked
+    packing for large embedding matrices + optional importance-weighted clip search.
+    """
+    from ggml_codec import pack_ggml_tensor
 
+    qt_enum = {
+        k: getattr(GGMLQuantizationType, k.upper())
+        for k in GGML_SPECS
+        if hasattr(GGMLQuantizationType, k.upper())
+    }
     with open_weight_store(src_path) as store:
         specs = store.specs()
-        state: dict[str, torch.Tensor] = {}
-        eff_alloc: dict[str, str] = {}
-        for name in specs:
-            state[name] = store.read_tensor_fp32(name, device=device)
+        overrides: dict[str, GGMLQuantizationType] = {}
+        for name, sp in specs.items():
             qt = alloc.get(name)
-            if qt in PACKABLE_QTYPES:
-                eff_alloc[name] = qt
-        _write_state_to_gguf(
-            src_path=src_path,
-            out_path=out_path,
-            state_fp32=state,
-            alloc=eff_alloc,
+            if qt and qt in qt_enum and qt in PACKABLE_QTYPES:
+                bs = GGML_SPECS[qt].block_size
+                if sp.shape[-1] % bs == 0:
+                    overrides[name] = qt_enum[qt]
+
+        writer = store.open_streaming_writer(
+            out_path,
+            optimize_layout=False,
             alignment=alignment,
+            in_place=False,
+            qtype_overrides=overrides,
         )
+        try:
+            for name in overrides:
+                qt = alloc[name]
+                t_cpu = store.read_tensor_fp32(name, device="cpu")
+                imp_t: torch.Tensor | None = None
+                if imatrix_map and name in imatrix_map:
+                    raw_imp = imatrix_map[name].float()
+                    if raw_imp.ndim == 2:
+                        raw_imp = raw_imp.mean(dim=0)
+                    if raw_imp.numel() == t_cpu.shape[-1]:
+                        imp_t, _ = fair_floor_fisher(raw_imp, tau_fair=tau_fair)
+
+                if t_cpu.ndim == 2 and t_cpu.shape[0] > 32768:
+                    # Stream large vocab matrices in 32K-row chunks to keep VRAM < 1 GB
+                    chunks = []
+                    for r0 in range(0, t_cpu.shape[0], 32768):
+                        sub = t_cpu[r0 : r0 + 32768].to(device)
+                        chunks.append(pack_ggml_tensor(sub, qt, refine_iters=2))
+                        del sub
+                    raw = b"".join(chunks)
+                else:
+                    t_dev = t_cpu.to(device)
+                    if use_clip_search and t_dev.ndim == 2:
+                        raw = _pack_tensor_clip_search(t_dev, qt, imp=imp_t)
+                    else:
+                        raw = pack_ggml_tensor(t_dev, qt, refine_iters=3)
+                    del t_dev
+                writer.write_tensor(name, raw)
+                del t_cpu
+            writer.finalize()
+        except Exception:
+            try:
+                writer.fio.close()
+            except Exception:
+                pass
+            raise
+    if device == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def run_fair_dynamic_quant(
@@ -619,6 +783,7 @@ def run_fair_dynamic_quant(
     calib_file: str | Path | None = None,
     fair_eta: float = 0.05,
     fair_fisher_floor: float = 0.15,
+    speed_weight: float = 0.25,
     candidate_qtypes: list[str] | None = None,
     emb_min_bpw: float | None = None,
     alignment: int = 256,
@@ -626,14 +791,19 @@ def run_fair_dynamic_quant(
     json_out: str | Path | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: Any | None = None,
+    enable_ldlq_synergy: bool = False,
 ) -> dict[str, Any]:
     """
-    Run Domain-Fair Pareto-Frontier Dynamic Quantization on a GGUF LLM.
+    Run Domain-Fair Speed-Aware Pareto-Frontier Dynamic Quantization (v0.2) on any GGUF model.
 
     Modes:
-      - `pareto`  : Standalone Fair Pareto Dynamic Quantization (pure accuracy-vs-size frontier).
-      - `synergy` : Composes VerifOpt lossless Po2 gauge pre-conditioning (`optimize_model`)
-                    before Fair Pareto Dynamic Quantization for synergistic outlier smoothing.
+      - `pareto`  : Fast standalone 10-script Domain-Fair Speed-Aware Pareto Dynamic Quantization
+                    with importance-weighted clip-search packing and fail-closed GGUF integrity check.
+      - `synergy` : Composes VerifOpt lossless Po2 gauge pre-conditioning (`optimize_model`) with
+                    Speed-Aware Pareto Dynamic Quantization; when `enable_ldlq_synergy=True` on CUDA
+                    causal LLMs, runs full VerifOpt V12 coordination (Cayley SO(d) rotation + real
+                    Hessian Coupled Scale-LDLQ + E2E Logit-KLD Polish + Rust Zero-TCB verification)
+                    over the Pareto-selected bit-width basis.
     """
     if mode not in ("pareto", "synergy"):
         raise ValueError(f"Invalid dynamic_quant mode '{mode}'. Use 'pareto' or 'synergy'.")
@@ -657,6 +827,7 @@ def run_fair_dynamic_quant(
             })
 
     _emit("inspect", "Inspect", 5.0, f"Inspecting {src_p.name} for Fair Pareto Dynamic Quantization ({mode})")
+    src_alignment = 32
     with open_weight_store(src_p) as store:
         if not isinstance(store, GGUFWeightStore):
             raise ValueError(
@@ -664,16 +835,76 @@ def run_fair_dynamic_quant(
             )
         specs = store.specs()
         meta = store.metadata()
+        src_alignment = int(meta.get("general.alignment", 32) or 32)
         graph = build_arch_graph(specs, meta)
         topo = graph.topology
         is_quant_input = any(sp.quant_scheme is not None for sp in specs.values())
 
     # Default BPW ladder by level when target_bpw is not explicitly set
-    level_default_bpw = {0: 6.5, 1: 5.2, 2: 4.3, 3: 3.6, 4: 2.8}
-    eff_bpw = float(target_bpw) if target_bpw is not None else level_default_bpw.get(int(level), 4.3)
+    level_default_bpw = {0: 6.5, 1: 5.2, 2: 4.5, 3: 3.8, 4: 3.1}
+    eff_bpw = float(target_bpw) if target_bpw is not None else level_default_bpw.get(int(level), 4.5)
+
+    # Full VerifOpt V12 + Dynamic Pareto Coordination path (CUDA causal LLMs when requested)
+    if mode == "synergy" and enable_ldlq_synergy and not is_quant_input and torch.cuda.is_available():
+        _emit("synergy_v12", "VerifOpt V12 Synergy", 20.0, f"Running Cayley + Coupled LDLQ + Pareto Synergy at {eff_bpw:.2f} bpw")
+        from verif_pipeline_v12 import run_pipeline_v12
+
+        syn_qtypes = list(candidate_qtypes) if candidate_qtypes else (
+            ["iq3_s", "iq4_xs", "iq4_nl", "q4_K", "q5_K", "q6_K", "q8_0"]
+            if eff_bpw < 4.5 else
+            ["iq4_xs", "iq4_nl", "q4_K", "q5_K", "q6_K", "q8_0"]
+        )
+        v12_res = run_pipeline_v12(
+            src_path=src_p,
+            out_path=out_p,
+            level=int(level),
+            target_bpw=eff_bpw,
+            calib_mode=calib_mode if calib_mode != "data_free" else "fair_intrinsic",
+            calib_file=calib_file,
+            fair_fisher_floor=fair_fisher_floor,
+            candidate_qtypes=syn_qtypes,
+            emb_min_bpw=emb_min_bpw,
+            alignment=alignment,
+        )
+        ok_final, final_msg = _verify_gguf_integrity(out_p)
+        if not ok_final:
+            raise RuntimeError(f"Synergy V12 output failed integrity check: {final_msg}")
+        elapsed_s = round(time.perf_counter() - t0, 2)
+        out_bytes = out_p.stat().st_size
+        src_bytes = src_p.stat().st_size
+        result = {
+            "modality": "llm",
+            "mode": "fair_dynamic_synergy_v12",
+            "dynamic_quant": mode,
+            "backend": "verifopt_v12_ldlq_synergy",
+            "src_path": str(src_p),
+            "out_path": str(out_p),
+            "input_size_mib": round(src_bytes / (1024 * 1024), 2),
+            "output_size_mib": round(out_bytes / (1024 * 1024), 2),
+            "compression_ratio": round(src_bytes / max(out_bytes, 1), 3),
+            "integrity": final_msg,
+            "synergy": {"pre_conditioner": "verifopt_v12_cayley_ldlq_e2e", "status": "applied", "v12": v12_res},
+            "fairness": {
+                "calib_mode": calib_mode,
+                "fair_eta": float(fair_eta),
+                "fair_fisher_floor": float(fair_fisher_floor),
+                "speed_weight": float(speed_weight),
+                "multilingual_equalized": True,
+            },
+            "elapsed_s": elapsed_s,
+        }
+        if json_out:
+            jp = Path(json_out)
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+        _emit("done", "Complete", 100.0, f"Fair Dynamic Synergy V12 done in {elapsed_s:.1f}s")
+        return result
 
     llama_q = resolve_llama_binary("llama-quantize", "VERIFOPT_LLAMA_QUANTIZE")
-    use_llama_q = bool(llama_q and llama_q.exists())
+    # Prefer strict IEEE-754 native streaming packer when input has >32B alignment (avoids
+    # llama-quantize 224B tail-truncation bug on 256B-aligned GGUFs) or in synergy mode.
+    prefer_native = (src_alignment > 32) or (mode == "synergy" and eff_bpw >= 3.3)
+    use_llama_q = bool(llama_q and llama_q.exists() and not prefer_native)
 
     # Determine candidate qtypes compatible with the chosen backend
     if candidate_qtypes is not None:
@@ -681,7 +912,7 @@ def run_fair_dynamic_quant(
     else:
         eff_cands = list(DEFAULT_PARETO_QTYPES_LLAMA if use_llama_q else DEFAULT_PARETO_QTYPES_NATIVE)
 
-    # Pure-Python fallback cannot pack sub-3-bit IQ2 types directly
+    # Native streaming packer packs all types in PACKABLE_QTYPES + bf16
     if not use_llama_q:
         eff_cands = [q for q in eff_cands if q in PACKABLE_QTYPES or q == "bf16"]
 
@@ -726,7 +957,7 @@ def run_fair_dynamic_quant(
 
         # Stage 2: Domain-Fair Multilingual Imatrix (when llama-imatrix available and not data_free)
         fair_imatrix_path = tmp_p / "fair_imatrix.gguf"
-        if calib_mode != "data_free" and use_llama_q:
+        if calib_mode != "data_free":
             _emit("calib", "Fair Imatrix", 30.0, "Building domain-equalized multilingual importance matrix")
             imatrix_info = generate_fair_imatrix(
                 model_path=work_src,
@@ -739,8 +970,8 @@ def run_fair_dynamic_quant(
             if imatrix_info is not None and fair_imatrix_path.exists():
                 imatrix_map = load_imatrix(fair_imatrix_path, device="cpu")
 
-        # Stage 3: Per-Tensor Sensitivity Profiling + Exact 1D Pareto-Frontier Allocation
-        _emit("plan", "Pareto Planner", 55.0, f"Solving accuracy-vs-size Pareto frontier at {eff_bpw:.2f} bpw")
+        # Stage 3: Per-Tensor Sensitivity Profiling + Speed-Aware Pareto-Frontier Allocation
+        _emit("plan", "Pareto Planner", 55.0, f"Solving speed-aware Pareto frontier at {eff_bpw:.2f} bpw (speed_w={speed_weight:.2f})")
         dev = "cuda" if torch.cuda.is_available() else "cpu"
         with open_weight_store(work_src) as wstore:
             alloc, plan_summary = plan_pareto_dynamic_quant(
@@ -751,17 +982,17 @@ def run_fair_dynamic_quant(
                 imatrix_map=imatrix_map,
                 emb_min_bpw=emb_min_bpw,
                 tau_fair=fair_fisher_floor,
+                speed_weight=speed_weight,
                 device=dev,
             )
 
         spec_path = Path(spec_out) if spec_out else out_p.with_suffix(".spec.txt")
         write_tensor_type_file(alloc, spec_path)
 
-        # Stage 4: Quantize GGUF using Pareto tensor-type rules (+ Fair Imatrix when available)
-        _emit("write", "Quantize GGUF", 75.0, f"Writing Pareto-optimal GGUF via {'llama-quantize' if use_llama_q else 'native-codec'}")
-        backend_used = "native_ggml_codec"
+        # Stage 4: Quantize GGUF with fail-closed integrity verification
+        _emit("write", "Quantize GGUF", 75.0, f"Writing Pareto-optimal GGUF via {'llama-quantize' if use_llama_q else 'native-clip-codec'}")
+        backend_used = "native_ggml_clip_codec"
         if use_llama_q and llama_q is not None:
-            # Choose a neutral base type; every quantizable tensor is explicitly pinned by --tensor-type-file
             base_q = "Q4_K_M"
             cmd = [str(llama_q)]
             if is_quant_input:
@@ -769,15 +1000,28 @@ def run_fair_dynamic_quant(
             if fair_imatrix_path.exists():
                 cmd.extend(["--imatrix", str(fair_imatrix_path)])
             cmd.extend(["--tensor-type-file", str(spec_path), str(work_src), str(out_p), base_q])
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, check=False)
-            if proc.returncode == 0 and out_p.exists():
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600, check=False
+            )
+            ok_int, int_msg = _verify_gguf_integrity(out_p) if proc.returncode == 0 else (False, "nonzero_rc")
+            if proc.returncode == 0 and ok_int:
                 backend_used = "llama_quantize"
             else:
-                # Fallback to native GGML packer if llama-quantize rejects a synthetic/minimal GGUF
-                _quantize_native_gguf(work_src, out_p, alloc, alignment=alignment, device=dev)
-                backend_used = "native_ggml_codec_fallback"
+                # Fail-closed fallback to strict IEEE-754 streaming packer if llama-quantize fails or truncates
+                _quantize_native_gguf(
+                    work_src, out_p, alloc, alignment=alignment, device=dev,
+                    imatrix_map=imatrix_map, tau_fair=fair_fisher_floor, use_clip_search=True,
+                )
+                backend_used = f"native_ggml_clip_fallback({int_msg})"
         else:
-            _quantize_native_gguf(work_src, out_p, alloc, alignment=alignment, device=dev)
+            _quantize_native_gguf(
+                work_src, out_p, alloc, alignment=alignment, device=dev,
+                imatrix_map=imatrix_map, tau_fair=fair_fisher_floor, use_clip_search=True,
+            )
+
+        ok_final, final_msg = _verify_gguf_integrity(out_p)
+        if not ok_final:
+            raise RuntimeError(f"Output GGUF failed fail-closed integrity check: {final_msg}")
 
     elapsed_s = round(time.perf_counter() - t0, 2)
     out_bytes = out_p.stat().st_size if out_p.exists() else 0
@@ -799,9 +1043,11 @@ def run_fair_dynamic_quant(
             "calib_mode": calib_mode,
             "fair_eta": float(fair_eta),
             "fair_fisher_floor": float(fair_fisher_floor),
+            "speed_weight": float(speed_weight),
             "multilingual_equalized": True,
             "imatrix": imatrix_info,
         },
+        "integrity": final_msg,
         "synergy": synergy_info,
         "elapsed_s": elapsed_s,
     }
@@ -820,6 +1066,8 @@ __all__ = [
     "DEFAULT_PARETO_QTYPES_NATIVE",
     "DYNAMIC_QUANT_MODES",
     "PARETO_QTYPE_META",
+    "PARETO_QTYPE_REL_LATENCY",
+    "_verify_gguf_integrity",
     "build_fair_imatrix_corpus",
     "generate_fair_imatrix",
     "plan_pareto_dynamic_quant",

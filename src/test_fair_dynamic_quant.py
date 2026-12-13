@@ -19,7 +19,9 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from fair_dynamic_quant import (
+    _verify_gguf_integrity,
     build_fair_imatrix_corpus,
+    plan_pareto_dynamic_quant,
     regularize_fair_imatrix,
     run_fair_dynamic_quant,
     solve_pareto_1d,
@@ -150,7 +152,7 @@ def test_end_to_end_pareto_and_synergy_via_sdk(tmp_path: Path) -> None:
     out_pareto = tmp_path / "tiny_pareto.gguf"
     out_synergy = tmp_path / "tiny_synergy.gguf"
 
-    assert SDK_VERSION == "0.1.0"
+    assert SDK_VERSION == "0.2.0"
 
     # CLI parser accepts --dynamic-quant
     ns = build_parser().parse_args([
@@ -191,6 +193,46 @@ def test_end_to_end_pareto_and_synergy_via_sdk(tmp_path: Path) -> None:
     # Output GGUF must be readable by WeightStore
     with open_weight_store(out_synergy) as st:
         assert len(st.specs()) >= 10
+
+
+def test_v02_integrity_and_speed_aware_pareto(tmp_path: Path) -> None:
+    src = _make_synthetic_gguf(tmp_path / "tiny_v02.gguf")
+    out = tmp_path / "tiny_v02_out.gguf"
+
+    # Integrity check accepts valid GGUF and rejects truncated GGUF (fail-closed)
+    ok, _ = _verify_gguf_integrity(src)
+    assert ok
+    trunc = tmp_path / "tiny_trunc.gguf"
+    raw = src.read_bytes()
+    trunc.write_bytes(raw[:-224])
+    ok_t, msg_t = _verify_gguf_integrity(trunc)
+    assert not ok_t and "out of bounds" in msg_t
+
+    # Run v0.2 synergy with speed_weight=0.25 and verify native streaming packer + integrity
+    res = run_fair_dynamic_quant(
+        src_path=src,
+        out_path=out,
+        mode="synergy",
+        target_bpw=4.8,
+        calib_mode="data_free",
+        speed_weight=0.25,
+    )
+    assert res["backend"].startswith("native_ggml_clip")
+    assert res["integrity"].startswith("ok")
+    ok_out, _ = _verify_gguf_integrity(out)
+    assert ok_out
+
+    # Speed-aware Pareto penalizes slow LUT formats vs speed_weight=0.0
+    from arch_graph import build_arch_graph
+    with open_weight_store(src) as st:
+        topo = build_arch_graph(st.specs(), st.metadata()).topology
+        alloc_fast, _ = plan_pareto_dynamic_quant(
+            st, topo, target_bpw=4.8,
+            candidate_qtypes=["iq3_s", "iq4_xs", "q4_K", "q5_K", "q6_K"],
+            speed_weight=0.5, device="cpu",
+        )
+    fast_cnt = sum(1 for q in alloc_fast.values() if q in ("q4_K", "q5_K", "q6_K"))
+    assert fast_cnt >= len(alloc_fast) // 2
 
 
 def test_no_vendor_names_in_dynamic_quant_code() -> None:

@@ -5447,6 +5447,74 @@ module AlphaBlendCongruence
 end
 
 (* ------------------------------------------------------------------------- *)
+(* Module 37: VerifOpt v0.2 Fair Dynamic Pareto Quantization Soundness       *)
+(* ------------------------------------------------------------------------- *)
+module FairDynamicParetoQuantV02
+  use int.Int
+  use real.RealInfix
+  use DomainFairnessGuarantee
+
+  (* 37a. Speed-Aware Cost Positivity & Ordering:
+          For fair_error >= 0, speed_weight >= 0, rel_lat >= 1.0,
+          the latency-penalized cost is non-negative and >= raw fair_error. *)
+  let lemma speed_aware_cost_sound (err sw rel_lat: real)
+    requires { 0.0 <=. err /\ 0.0 <=. sw /\ 1.0 <=. rel_lat }
+    ensures  {
+      let mult = 1.0 +. sw *. (rel_lat -. 1.0) in
+      let cost = err *. mult in
+      1.0 <=. mult /\ 0.0 <=. cost /\ err <=. cost }
+  = let mult = 1.0 +. sw *. (rel_lat -. 1.0) in
+    assert { 0.0 <=. rel_lat -. 1.0 };
+    assert { 0.0 <=. sw *. (rel_lat -. 1.0) };
+    assert { 1.0 <=. mult };
+    assert { 0.0 <=. err *. (mult -. 1.0) }
+
+  (* 37b. Greedy Pareto Upgrade Budget Safety & Error Monotonicity:
+          Every accepted upgrade step (db >= 0, de >= 0, tot_b + db <= budget)
+          preserves tot_b' <= budget and monotonically lowers total error. *)
+  let pareto_greedy_step (tot_b tot_e db de budget: real) : (real, real)
+    requires { 0.0 <=. tot_b /\ tot_b <=. budget /\ 0.0 <=. tot_e }
+    requires { 0.0 <=. db /\ 0.0 <=. de /\ de <=. tot_e }
+    ensures  {
+      let (nb, ne) = result in
+      0.0 <=. nb /\ nb <=. budget /\ 0.0 <=. ne /\ ne <=. tot_e }
+  = if tot_b +. db <=. budget then (tot_b +. db, tot_e -. de)
+    else (tot_b, tot_e)
+
+  (* 37c. Fair Multilingual Imatrix Regularization Non-Starvation:
+          Isotropic shrinkage (eta in (0,1]) followed by floor tau_fair in (0,1]
+          guarantees every language/channel/expert importance is strictly > 0
+          and >= tau_fair * mean. *)
+  let lemma fair_imatrix_non_starvation (raw_i mean_v eta tau_fair: real)
+    requires { 0.0 <=. raw_i /\ 0.0 <. mean_v }
+    requires { 0.0 <. eta /\ eta <=. 1.0 /\ 0.0 <. tau_fair /\ tau_fair <=. 1.0 }
+    ensures  {
+      let s_i = (1.0 -. eta) *. raw_i +. eta *. mean_v in
+      let flr = tau_fair *. mean_v in
+      let out_i = if s_i <. flr then flr else s_i in
+      0.0 <. s_i /\ 0.0 <. flr /\ flr <=. out_i /\ 0.0 <. out_i }
+  = isotropic_shrinkage_floor raw_i mean_v eta;
+    min_fisher_floor_positive ((1.0 -. eta) *. raw_i +. eta *. mean_v) mean_v tau_fair
+
+  (* 37d. Importance-Weighted Clip-Search Non-Regression:
+          Selecting argmin over a clip grid containing c = 1.0 (unclipped RTN)
+          guarantees final MSE <= unclipped RTN MSE. *)
+  let clip_search_select (err_cur err_cand: real) : real
+    requires { 0.0 <=. err_cur /\ 0.0 <=. err_cand }
+    ensures  { 0.0 <=. result /\ result <=. err_cur /\ result <=. err_cand }
+  = if err_cand <. err_cur then err_cand else err_cur
+
+  (* 37e. Fail-Closed GGUF File-Bounds Integrity Soundness:
+          If every tensor satisfies 0 <= off and 0 <= nb and off + nb <= fsize,
+          then every byte read at off + k (0 <= k < nb) is strictly in [0, fsize). *)
+  let lemma gguf_tensor_bounds_safe (off nb fsize k: int)
+    requires { 0 <= off /\ 0 <= nb /\ off + nb <= fsize }
+    requires { 0 <= k /\ k < nb }
+    ensures  { 0 <= off + k /\ off + k < fsize }
+  = ()
+end
+
+(* ------------------------------------------------------------------------- *)
 (* Module 36: 3DGS Spatial Morton Permutation Rendering Equivalence          *)
 (* ------------------------------------------------------------------------- *)
 module MortonPermutationRenderEquiv
