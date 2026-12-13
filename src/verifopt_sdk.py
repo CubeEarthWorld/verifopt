@@ -910,8 +910,13 @@ def optimize_model(
             Path(cfg_obj.json_out).write_text(json.dumps(res, indent=2, default=str), encoding="utf-8")
         return res
 
-    # Bonus mode: Domain-Fair Pareto-Frontier Dynamic Quantization (standalone or VerifOpt synergy)
+    # Bonus mode: Domain-Fair Speed-Aware Pareto Dynamic Quantization (off / pareto / synergy)
     if cfg_obj.dynamic_quant != "off":
+        auto_ldlq_synergy = (
+            cfg_obj.dynamic_quant == "synergy"
+            and cfg_obj.calib_mode != "data_free"
+            and torch.cuda.is_available()
+        )
         res = run_fair_dynamic_quant(
             src_path=cfg_obj.src_path,
             out_path=cfg_obj.out_path,
@@ -928,6 +933,7 @@ def optimize_model(
             json_out=cfg_obj.json_out,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
+            enable_ldlq_synergy=auto_ldlq_synergy,
         )
         res["version"] = f"{PRODUCT_NAME} v{SDK_VERSION} (Dynamic Pareto: {cfg_obj.dynamic_quant})"
         res["certificate"] = cert_meta
