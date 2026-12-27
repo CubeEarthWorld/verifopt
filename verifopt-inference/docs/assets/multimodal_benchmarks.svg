@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 410" width="1200" height="410" role="img" aria-label="VerifOpt Diffusion, 3DGS, and SPZ 4 Benchmarks">
+<defs><style>
+text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #18181b; }
+.title { font-size: 14px; font-weight: 700; }
+.sub { font-size: 11px; fill: #52525b; }
+.lbl { font-size: 11px; fill: #27272a; }
+.val { font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.grid { stroke: #e4e4e7; stroke-width: 1; }
+.axis { stroke: #a1a1aa; stroke-width: 1.2; }
+</style></defs>
+<rect width="1200" height="410" rx="10" fill="#ffffff" stroke="#e4e4e7" stroke-width="1"/>
+<text x="28" y="36" class="title">Diffusion Image (SD-Turbo 512x512)</text>
+<text x="28" y="52" class="sub">PSNR (dB) vs FP16 — higher is better (VRAM -49 to -54%)</text>
+<text x="148" y="110" text-anchor="end" class="lbl">Naive INT4 (808 MiB)</text>
+<rect x="156" y="96" width="90.1" height="22" rx="4" fill="#94a3b8"/>
+<text x="252.1" y="111" class="val">14.42 dB | SSIM 0.49</text>
+<text x="148" y="174" text-anchor="end" class="lbl">VerifOpt L1 (864 MiB)</text>
+<rect x="156" y="160" width="109.9" height="22" rx="4" fill="#2563eb"/>
+<text x="271.9" y="175" class="val">17.58 dB (+3.16) | 0.70</text>
+<text x="148" y="238" text-anchor="end" class="lbl">VerifOpt L2 (785 MiB)</text>
+<rect x="156" y="224" width="98.8" height="22" rx="4" fill="#059669"/>
+<text x="260.8" y="239" class="val">15.80 dB (+1.38) | 0.62</text>
+<text x="148" y="302" text-anchor="end" class="lbl">VerifOpt L3 (714 MiB)</text>
+<rect x="156" y="288" width="89.7" height="22" rx="4" fill="#0891b2"/>
+<text x="251.7" y="303" class="val">14.35 dB (4.15x) | 0.53</text>
+<text x="425" y="36" class="title">Diffusion LM (Rhine-AI/basil-1b, 4x Loop)</text>
+<text x="425" y="52" class="sub">Mean Logit KLD across t=0.1..0.8 — lower is better</text>
+<text x="555" y="110" text-anchor="end" class="lbl">Naive INT4 (537 MiB)</text>
+<rect x="563" y="96" width="105.2" height="22" rx="4" fill="#94a3b8"/>
+<text x="674.2" y="111" class="val">0.1783 (ref)</text>
+<text x="555" y="174" text-anchor="end" class="lbl">VerifOpt L2 NoLoopAmp</text>
+<rect x="563" y="160" width="81.9" height="22" rx="4" fill="#d97706"/>
+<text x="650.9" y="175" class="val">0.1388 (-22%)</text>
+<text x="555" y="238" text-anchor="end" class="lbl">VerifOpt L2 LoopAmp</text>
+<rect x="563" y="224" width="60.1" height="22" rx="4" fill="#059669"/>
+<text x="629.1" y="239" class="val">0.1019 (-43%, 531 MiB)</text>
+<text x="555" y="302" text-anchor="end" class="lbl">VerifOpt L1 Accuracy</text>
+<rect x="563" y="288" width="66.7" height="22" rx="4" fill="#2563eb"/>
+<text x="635.7" y="303" class="val">0.1130 (-37%, 584 MiB)</text>
+<text x="825" y="36" class="title">3DGS + SPZ 4 Composable (100K SH-3, 8-View)</text>
+<text x="825" y="52" class="sub">Compression (x) vs PSNR (dB) — top-right is better</text>
+<line x1="859" y1="311.3" x2="1174" y2="311.3" class="grid"/>
+<text x="853" y="315.3" text-anchor="end" class="sub">30</text>
+<line x1="859" y1="265.8" x2="1174" y2="265.8" class="grid"/>
+<text x="853" y="269.8" text-anchor="end" class="sub">40</text>
+<line x1="859" y1="220.4" x2="1174" y2="220.4" class="grid"/>
+<text x="853" y="224.4" text-anchor="end" class="sub">50</text>
+<line x1="859" y1="174.9" x2="1174" y2="174.9" class="grid"/>
+<text x="853" y="178.9" text-anchor="end" class="sub">60</text>
+<line x1="859" y1="129.5" x2="1174" y2="129.5" class="grid"/>
+<text x="853" y="133.5" text-anchor="end" class="sub">70</text>
+<line x1="889.5" y1="84" x2="889.5" y2="334" class="grid"/>
+<text x="889.5" y="350" text-anchor="middle" class="sub">5x</text>
+<line x1="940.3" y1="84" x2="940.3" y2="334" class="grid"/>
+<text x="940.3" y="350" text-anchor="middle" class="sub">10x</text>
+<line x1="991.1" y1="84" x2="991.1" y2="334" class="grid"/>
+<text x="991.1" y="350" text-anchor="middle" class="sub">15x</text>
+<line x1="1041.9" y1="84" x2="1041.9" y2="334" class="grid"/>
+<text x="1041.9" y="350" text-anchor="middle" class="sub">20x</text>
+<line x1="1092.7" y1="84" x2="1092.7" y2="334" class="grid"/>
+<text x="1092.7" y="350" text-anchor="middle" class="sub">25x</text>
+<line x1="1143.5" y1="84" x2="1143.5" y2="334" class="grid"/>
+<text x="1143.5" y="350" text-anchor="middle" class="sub">30x</text>
+<line x1="859" y1="334" x2="1174" y2="334" class="axis"/>
+<line x1="859" y1="84" x2="859" y2="334" class="axis"/>
+<polyline points="900.9,101.5 927.0,155.3 954.2,241.2" fill="none" stroke="#2563eb" stroke-width="2"/>
+<circle cx="900.9" cy="101.5" r="4.5" fill="#2563eb"/>
+<text x="906.9" y="96.5" class="val">VGS L1</text>
+<circle cx="927.0" cy="155.3" r="4.5" fill="#2563eb"/>
+<text x="933.0" y="150.3" class="val">VGS L2</text>
+<circle cx="954.2" cy="241.2" r="4.5" fill="#2563eb"/>
+<text x="960.2" y="236.2" class="val">VGS L3</text>
+<polyline points="1013.4,277.5 1050.0,277.9 1097.9,282.0 1158.6,316.8" fill="none" stroke="#059669" stroke-width="2.5"/>
+<circle cx="1013.4" cy="277.5" r="5" fill="#059669" stroke="#fff" stroke-width="1.2"/>
+<circle cx="1050.0" cy="277.9" r="5" fill="#059669" stroke="#fff" stroke-width="1.2"/>
+<circle cx="1097.9" cy="282.0" r="5" fill="#059669" stroke="#fff" stroke-width="1.2"/>
+<circle cx="1158.6" cy="316.8" r="5" fill="#059669" stroke="#fff" stroke-width="1.2"/>
+<text x="1015.4" y="267.5" class="val" fill="#047857">L0+SPZ4 (-20%, 0dB)</text>
+<text x="1097.9" y="272.0" text-anchor="middle" class="val" fill="#047857">L2+SPZ4 (25.5x)</text>
+<text x="1152.6" y="307.8" text-anchor="end" class="val" fill="#047857">L3+SPZ4 (31.5x)</text>
+<rect x="973.6" y="273.0" width="9" height="9" fill="#dc2626"/>
+<text x="972.1" y="291.5" text-anchor="end" class="val" fill="#dc2626">SPZ4 Def</text>
+<rect x="985.4" y="308.8" width="9" height="9" fill="#dc2626"/>
+<text x="983.9" y="327.3" text-anchor="end" class="val" fill="#dc2626">SPZ4 Cmp</text>
+</svg>

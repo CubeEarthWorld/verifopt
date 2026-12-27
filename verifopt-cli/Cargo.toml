@@ -1,0 +1,15 @@
+[package]
+name = "verifopt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified zero-dependency VerifOpt CLI (core + train + inference + Zero-TCB verifier)"
+
+[[bin]]
+name = "verifopt"
+path = "src/main.rs"
+
+[dependencies]
+verifopt-core = { path = "../verifopt-core" }
+verifopt-train = { path = "../verifopt-train" }
+verifopt-inference = { path = "../verifopt-inference" }

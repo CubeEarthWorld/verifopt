@@ -1,0 +1,10 @@
+[package]
+name = "verifopt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Formally verified zero-dependency Rust + C-ABI numerical core, Blackwell MXFP8/SR-E4M3FN, and mixed-precision GGML engine for VerifOpt"
+
+[lib]
+name = "verifopt_core"
+crate-type = ["cdylib", "rlib"]
