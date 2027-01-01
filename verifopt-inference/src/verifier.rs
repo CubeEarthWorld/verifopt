@@ -780,7 +780,7 @@ pub fn verify_disk_quant(
     for (name, st) in &src_m.tensors {
         let Some(dt) = dst_m.tensors.get(name) else { return fail(&format!("missing_tensor:{name}")); };
         if st.shape != dt.shape { return fail(&format!("shape_mismatch:{name}")); }
-        let is_quant = !matches!(dt.dtype_code, GGML_F32 | GGML_F16 | GGML_BF16);
+        let is_quant = !matches!(dt.dtype_code, GGML_F32 | GGML_F16 | GGML_BF16) && dt.dtype_code < 100;
         if is_quant { quant_names.push(name.clone()); }
         if let Some(ref rmap) = rules {
             if let Some(&exp_code) = rmap.get(name) {
@@ -802,8 +802,13 @@ pub fn verify_disk_quant(
     let mut jobs: Vec<(usize, usize, usize, bool)> = Vec::new();
     for (ti, name) in all_names.iter().enumerate() {
         let dt = &dst_m.tensors[name];
-        let ncols = *dt.shape.last().unwrap_or(&1);
-        let nrows: usize = dt.shape.iter().product::<usize>() / ncols.max(1);
+        let nelems: usize = dt.shape.iter().product();
+        let (nrows, _ncols) = if dt.shape.len() == 4 && dt.shape[0] > 0 {
+            (dt.shape[0], nelems / dt.shape[0])
+        } else {
+            let c = *dt.shape.last().unwrap_or(&1);
+            (nelems / c.max(1), c)
+        };
         if nrows == 0 { jobs.push((ti, 0, 0, true)); }
         else {
             let mut r0 = 0usize;
@@ -832,7 +837,18 @@ pub fn verify_disk_quant(
                     let (st, dt) = (&sr.tensors[name], &dr.tensors[name]);
                     let (sb, db) = (sr.slice(st), dr.slice(dt));
                     if do_h { hashes.push((name.clone(), Sha256::digest(db))); }
-                    let ncols = *dt.shape.last().unwrap_or(&1);
+                    if dt.dtype_code >= 100 || st.dtype_code >= 100 {
+                        if sb != db {
+                            return Err(format!("{name}: passthrough integer/raw byte mismatch"));
+                        }
+                        continue;
+                    }
+                    let nelems: usize = dt.shape.iter().product();
+                    let ncols = if dt.shape.len() == 4 && dt.shape[0] > 0 {
+                        nelems / dt.shape[0]
+                    } else {
+                        *dt.shape.last().unwrap_or(&1)
+                    };
                     let (s_bs, s_ts) = ggml_block_info(st.dtype_code).map_err(|e| format!("{name}: {e}"))?;
                     let (d_bs, d_ts) = ggml_block_info(dt.dtype_code).map_err(|e| format!("{name}: {e}"))?;
                     let (s_rb, d_rb) = ((ncols / s_bs) * s_ts, (ncols / d_bs) * d_ts);

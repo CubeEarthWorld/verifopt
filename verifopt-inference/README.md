@@ -13,10 +13,10 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../LICENSE)
 [![Why3 Proofs](https://img.shields.io/badge/Why3_Formal_Proofs-139%2F139_Valid_(0_Axioms)-16a34a.svg)](../proofs/verifopt_complete.mlw)
-[![CUDA Kernels](https://img.shields.io/badge/CUDA_12.8-Strict_IEEE--754_(--fmad%3Dfalse)-2563eb.svg)](tools/verifopt_cuda.cu)
+[![StableHLO / PJRT](https://img.shields.io/badge/Accelerator_ABI-StableHLO_MLIR_%2B_PJRT-2563eb.svg)](../verifopt-train/src/graph.rs)
 [![Platforms](https://img.shields.io/badge/Platform-Windows_%7C_Linux-52525b.svg)](webui/README.md)
 
-VerifOpt optimizes model weights and spatial representations **without changing tensor shapes or execution graphs** (the opt-in `density` pass is the lossless shape-folding exception), combining **Why3 formal proofs (139 / 139 Valid = 128 theorems + 11 C-audit VCs, 0 axioms)** in [`proofs/verifopt_complete.mlw`](../proofs/verifopt_complete.mlw), a **zero-dependency Rust + C-ABI engine** (`verifopt-core`, `verifopt-inference`, `verifopt-cli`), a **Zero-TCB Rust disk-byte verifier** (with formally extracted C verification logic), **strict IEEE-754 CUDA 12.8 fused kernels**, and **zero-external-corpus domain fairness**.
+VerifOpt optimizes model weights and spatial representations **without changing tensor shapes or execution graphs** (the opt-in `density` pass is the lossless shape-folding exception), combining **Why3 formal proofs (139 / 139 Valid = 128 theorems + 11 C-audit VCs, 0 axioms)** in [`proofs/verifopt_complete.mlw`](../proofs/verifopt_complete.mlw), a **zero-dependency Rust + C-ABI engine** (`verifopt-core`, `verifopt-inference`, `verifopt-cli`), a **Zero-TCB Rust disk-byte verifier** (with formally extracted C verification logic), **declarative StableHLO/PJRT C-ABI lowering**, and **zero-external-corpus domain fairness**.
 
 ---
 
@@ -31,7 +31,7 @@ VerifOpt optimizes model weights and spatial representations **without changing 
   - Outperforms standard Q4 and third-party baselines in **4-Domain OOD KLD (-49% to -63%)**, **WT2 KLD (-60% to -67%)**, and **unmodified `llama.cpp` throughput (`pp512` up to +18.4%, `tg128` up to +6.7%)**.
   - **KV-Cache Quantization Resilience**: Under `Q8_0` KV (-46.9% KV VRAM), KLD drift is `+0.00004` to `+0.00037`; even under `Q4_0` KV (-71.9% KV VRAM), VerifOpt beats baseline `F16` KV by **-40% lower KLD**.
 - **Modality-Agnostic & Universal Formats**:
-  - Single unified engine & strict IEEE-754 kernel ABI (`tools/verifopt_cuda.cu` + bit-exact PyTorch fallback) serving **LLMs** (`GGUF`, `Safetensors` single/sharded, `MLX`, `PyTorch`, `NPZ`), **Diffusion Image pipelines** (`MOSS-Image`, `FLUX`, `SD3`, `SD-Turbo`, DiT/UNet), **Diffusion LMs** (looped AdaLN transformers such as `basil_duodit`, LLaDA, Dream), and **3D Gaussian Splatting** (`.ply` / `.vgs`).
+  - Single unified zero-dependency Rust + C-ABI engine & portable StableHLO/PJRT lowering serving **LLMs** (`GGUF`, `Safetensors` single/sharded, `VOPT`, `NPZ`), **Diffusion Image pipelines** (`MOSS-Image`, `FLUX`, `SD3`, `SD-Turbo`, DiT/UNet), **Diffusion LMs** (looped AdaLN transformers such as `basil_duodit`, LLaDA, Dream), and **3D Gaussian Splatting** (`.ply` / `.vgs`).
 - **First-Principles Zero Domain Discrimination**:
   - Never calibrates on an external English corpus. Uses full-vocabulary uniform + multi-script intrinsic probes, uniform timestep sampling $t \in (0, 1]$, Hessian condition-number cap $\kappa(H) \le 2000$, and minimum Fisher floor $\tau_{\text{fair}} = 0.15$ — protecting Japanese, CJK, Code, Math, and non-English domains equally.
 - **Potential Applications in LLM & Diffusion Training**:

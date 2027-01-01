@@ -23,7 +23,8 @@ use verifopt_core::numerics::{
 };
 
 use crate::containers::{
-    encode_f32_to_dtype_bytes, ggml_code_to_name, json_escape, make_gguf_kv_u32, optimize_ply_3dgs_lossless,
+    encode_f32_to_dtype_bytes, ggml_code_to_name, json_escape, make_gguf_kv_u32,
+    optimize_ply_3dgs_high_precision, optimize_ply_3dgs_lossless,
     parse_container, read_ply_3dgs_f32, write_gguf_v3, write_gguf_v3_streaming, write_ply_3dgs_f32,
     write_safetensors_single, ContainerModel, GgufTensorMeta, GgufTensorOut, Sha256, GGML_BF16,
     GGML_F16, GGML_F32,
@@ -479,6 +480,18 @@ pub struct OptimizeReport {
     pub json: String,
 }
 
+fn quant_matrix_dims(shape: &[usize]) -> (usize, usize) {
+    let nelems: usize = shape.iter().product();
+    if shape.len() == 4 && shape[0] > 0 {
+        // Flatten 4D Conv2d [out_ch, in_ch, kh, kw] -> [out_ch, in_ch * kh * kw]
+        let nrows = shape[0];
+        (nrows, nelems / nrows)
+    } else {
+        let ncols = *shape.last().unwrap_or(&1);
+        (nelems / ncols.max(1), ncols)
+    }
+}
+
 fn is_protected_non_quant(name: &str, shape: &[usize]) -> bool {
     if shape.len() < 2 { return true; }
     let nl = name.to_ascii_lowercase();
@@ -669,17 +682,26 @@ pub fn optimize_model(opts: &OptimizeOptions) -> Result<OptimizeReport, String> 
     }
     let ext = opts.src_path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     if ext == "ply" {
+        let in_bytes = path_size_bytes(&opts.src_path);
         let mut ply = read_ply_3dgs_f32(&opts.src_path)?;
-        let (d0, d1) = optimize_ply_3dgs_lossless(&mut ply)?;
+        let (d0, d1, pruned, mode_str) = if opts.level == 0 {
+            let (d0, d1) = optimize_ply_3dgs_lossless(&mut ply)?;
+            (d0, d1, 0usize, "gs_lossless")
+        } else {
+            let (d0, d1, pruned, _pb) = optimize_ply_3dgs_high_precision(&mut ply, opts.level)?;
+            (d0, d1, pruned, "gs_high_precision")
+        };
         write_ply_3dgs_f32(&opts.dst_path, &ply)?;
         let out_bytes = path_size_bytes(&opts.dst_path);
         let elapsed_s = t0.elapsed().as_secs_f64();
         let red = if d0 > 1e-12 { (1.0 - d1 / d0) * 100.0 } else { 0.0 };
+        let size_ratio_pct = if in_bytes > 0 { (out_bytes as f64 / in_bytes as f64) * 100.0 } else { 100.0 };
+        let achieved_bpw = 32.0 * (size_ratio_pct / 100.0);
         let json = format!(
-            "{{\"ok\":true,\"modality\":\"gaussian_splat_3d\",\"mode\":\"gs_lossless\",\"level\":0,\"n_gaussians\":{},\"step_dist_before\":{:.6},\"step_dist_after\":{:.6},\"step_reduction_pct\":{:.2},\"achieved_bpw\":32.0,\"output_mib\":{:.2},\"verified\":true,\"elapsed_s\":{:.3}}}",
-            ply.n_gaussians, d0, d1, red, out_bytes as f64 / (1024.0 * 1024.0), elapsed_s
+            "{{\"ok\":true,\"modality\":\"gaussian_splat_3d\",\"mode\":\"{}\",\"level\":{},\"n_gaussians\":{},\"pruned_splats\":{},\"n_props\":{},\"step_dist_before\":{:.6},\"step_dist_after\":{:.6},\"step_reduction_pct\":{:.2},\"size_ratio_pct\":{:.2},\"achieved_bpw\":{:.2},\"output_mib\":{:.2},\"verified\":true,\"elapsed_s\":{:.3}}}",
+            mode_str, opts.level, ply.n_gaussians, pruned, ply.prop_names.len(), d0, d1, red, size_ratio_pct, achieved_bpw, out_bytes as f64 / (1024.0 * 1024.0), elapsed_s
         );
-        return Ok(OptimizeReport { ok: true, modality: "gaussian_splat_3d".into(), level: 0, achieved_bpw: 32.0, output_bytes: out_bytes, verified: true, elapsed_s, json });
+        return Ok(OptimizeReport { ok: true, modality: "gaussian_splat_3d".into(), level: opts.level, achieved_bpw, output_bytes: out_bytes, verified: true, elapsed_s, json });
     }
 
     let model = parse_container(&opts.src_path)?;
@@ -776,8 +798,7 @@ pub fn optimize_model(opts: &OptimizeOptions) -> Result<OptimizeReport, String> 
         let t = &model.tensors[name];
         let nelems: u64 = t.shape.iter().map(|&d| d as u64).product();
         total_params += nelems;
-        let ncols = *t.shape.last().unwrap_or(&1);
-        let nrows = (nelems as usize) / ncols.max(1);
+        let (nrows, ncols) = quant_matrix_dims(&t.shape);
 
         if is_protected_non_quant(name, &t.shape) || ncols % 32 != 0 {
             fixed_bytes += t.nbytes as f64;
@@ -891,9 +912,7 @@ pub fn optimize_model(opts: &OptimizeOptions) -> Result<OptimizeReport, String> 
         let name = &model.tensor_order[idx];
         let t = &model.tensors[name];
         if let Some(&qt) = chosen_qtypes.get(name) {
-            let nelems: usize = t.shape.iter().product();
-            let ncols = *t.shape.last().unwrap_or(&1);
-            let nrows = nelems / ncols.max(1);
+            let (nrows, ncols) = quant_matrix_dims(&t.shape);
             let mut w_f32 = model.tensor_to_f32(t)?;
             apply_po2_if_needed(name, &mut w_f32, nrows, ncols);
             let imp = if let Some(im_raw) = imat.get(name) {

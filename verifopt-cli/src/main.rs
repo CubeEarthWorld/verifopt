@@ -9,6 +9,7 @@
 //!   - `train-selftest [--json]`
 //!   - `train-bench [--steps N] [--hidden D] [--mxfp8-resident] [--json]`
 //!   - `train-density --src <p.npz|.safetensors|.vopt> [--out <p>] [--json]`
+//!   - `train-graph [--rows R] [--cols C] [--bf16] [--kahan] [--role matrix|norm|nodecay]`
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,10 @@ use verifopt_train::engine::{
     step_matrix_bf16_inplace_impl, step_matrix_mxfp8_resident_inplace_impl, GradSource,
     Mxfp8GradAccum, VerifOptConfig, VerifOptMatrixState, VerifOptMxfp8MatrixState,
 };
+use verifopt_train::graph::{
+    build_verifopt_step_graph, emit_stablehlo_with_aliasing, optimize_graph, DType,
+    GraphOptHyperparams, ParamRole, ParamSpec,
+};
 
 fn usage() {
     eprintln!(
@@ -40,7 +45,8 @@ fn usage() {
            verifopt density --src <p> [--out <p>] [--json]\n\
            verifopt train-selftest [--json]\n\
            verifopt train-bench [--steps N] [--hidden D] [--mxfp8-resident] [--json]\n\
-           verifopt train-density --src <p.npz|.safetensors|.vopt> [--out <p>] [--json]"
+           verifopt train-density --src <p.npz|.safetensors|.vopt> [--out <p>] [--json]\n\
+           verifopt train-graph [--rows R] [--cols C] [--bf16] [--kahan] [--role matrix|norm|nodecay]"
     );
 }
 
@@ -304,6 +310,26 @@ fn cmd_train_density(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_train_graph(args: &[String]) -> ExitCode {
+    let rows: usize = flag_val(args, "--rows").and_then(|s| s.parse().ok()).unwrap_or(512);
+    let cols: usize = flag_val(args, "--cols").and_then(|s| s.parse().ok()).unwrap_or(512);
+    let dtype = if has_flag(args, "--bf16") { DType::BF16 } else { DType::F32 };
+    let kahan = has_flag(args, "--kahan");
+    let role = match flag_val(args, "--role").unwrap_or("matrix") {
+        "norm" => ParamRole::NormGain1D,
+        "nodecay" => ParamRole::NoDecay,
+        _ => ParamRole::Matrix2D,
+    };
+    let shape = if cols == 0 { vec![rows] } else { vec![rows, cols] };
+    let built = build_verifopt_step_graph(
+        &[ParamSpec { name: "w".into(), shape, dtype, role, kahan }],
+        GraphOptHyperparams::default(),
+    );
+    let opt = optimize_graph(&built.graph);
+    print!("{}", emit_stablehlo_with_aliasing(&opt, "verifopt_step", &built.aliases));
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -321,6 +347,7 @@ fn main() -> ExitCode {
         "train-selftest" => cmd_train_selftest(),
         "train-bench" => cmd_train_bench(rest),
         "train-density" => cmd_train_density(rest),
+        "train-graph" => cmd_train_graph(rest),
         "-h" | "--help" | "help" => { usage(); ExitCode::SUCCESS }
         other => {
             eprintln!("Unknown subcommand: {other}");

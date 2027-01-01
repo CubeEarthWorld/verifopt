@@ -459,6 +459,11 @@ pub fn ggml_block_info(dtype_code: u32) -> Result<(usize, usize), String> {
         6 => Ok((32, 22)),
         7 => Ok((32, 24)),
         10 => Ok((256, 84)),
+        // Safetensors passthrough non-quantized dtypes (F64/I64/U64/I32/U32/I16/U16/I8/U8/BOOL/FP8)
+        100 | 101 | 105 => Ok((1, 8)),
+        102 | 106 => Ok((1, 4)),
+        103 | 107 => Ok((1, 2)),
+        104 | 108 | 109 | 110 | 111 => Ok((1, 1)),
         _ => Err(format!("unsupported ggml dtype code {dtype_code}")),
     }
 }
@@ -607,26 +612,26 @@ pub fn parse_gguf(path: &Path) -> Result<ContainerModel, String> {
     let n_kv = r.u64()? as usize;
 
     let mut alignment: usize = 32;
-    let mut kv_entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut kv_entries: BTreeMap<&str, &[u8]> = BTreeMap::new();
     let mut gguf_kvs = Vec::with_capacity(n_kv);
     let mut meta_strings = BTreeMap::new();
     let mut meta_u64s = BTreeMap::new();
 
     for _ in 0..n_kv {
         let klen = r.u64()? as usize;
-        let key = std::str::from_utf8(r.take(klen)?).map_err(|_| "bad utf8 kv key")?.to_string();
+        let key = std::str::from_utf8(r.take(klen)?).map_err(|_| "bad utf8 kv key")?;
         let val_start = r.pos;
         let vtype = r.u32()?;
         let (scalar, s_val) = skip_gguf_value(&mut r, vtype)?;
         let val_end = r.pos;
-        let raw_tv = data[val_start..val_end].to_vec();
+        let raw_tv = &data[val_start..val_end];
         if let Some(sv) = s_val {
-            meta_strings.insert(key.clone(), sv);
+            meta_strings.insert(key.to_owned(), sv);
         }
         if let Some(uv) = scalar {
-            meta_u64s.insert(key.clone(), uv);
+            meta_u64s.insert(key.to_owned(), uv);
         }
-        gguf_kvs.push(GgufKvRaw { key: key.clone(), raw_type_and_value: raw_tv.clone() });
+        gguf_kvs.push(GgufKvRaw { key: key.to_owned(), raw_type_and_value: raw_tv.to_vec() });
         if key == "general.alignment" {
             if let Some(a) = scalar {
                 if a > 0 { alignment = a as usize; }
@@ -1083,9 +1088,17 @@ pub fn parse_container(path: &Path) -> Result<ContainerModel, String> {
 pub fn encode_f32_to_dtype_bytes(vals: &[f32], dtype_code: u32) -> Result<Vec<u8>, String> {
     match dtype_code {
         GGML_F32 => {
-            let mut out = Vec::with_capacity(vals.len() * 4);
-            for &v in vals { out.extend_from_slice(&v.to_le_bytes()); }
-            Ok(out)
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: f32 has no padding. The byte view covers exactly the
+                // borrowed slice, requires alignment 1 and is copied immediately.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals))
+                };
+                Ok(raw.to_vec())
+            }
+            #[cfg(target_endian = "big")]
+            Ok(vals.iter().flat_map(|v| v.to_le_bytes()).collect())
         }
         GGML_BF16 => {
             let mut out = Vec::with_capacity(vals.len() * 2);
@@ -1663,4 +1676,85 @@ pub fn optimize_ply_3dgs_lossless(ply: &mut Ply3dgs) -> Result<(f64, f64), Strin
     }
     let dist_after = step_dist(&ply.data);
     Ok((dist_before, dist_after))
+}
+
+/// High-precision lossy 3DGS `.ply` compression targeting <= 50% file size while preserving
+/// standard `binary_little_endian 1.0` `.ply` compatibility and full FP32 geometry/color/rotation:
+///   1. Runs lossless Morton Z-order + unit quaternion canonicalization (`optimize_ply_3dgs_lossless`)
+///   2. Prunes non-finite or near-invisible splats (`sigmoid(opacity) < thresh`)
+///   3. Strips all-zero unused normal columns (`nx`, `ny`, `nz`)
+///   4. Keeps full FP32 `x,y,z`, `f_dc_0..2`, `opacity`, `scale_0..2`, `rot_0..3` and caps
+///      high-order SH (`f_rest_*`) by level: L1 -> 24 (SH2), L2 -> 9 (SH1, ~35% size), L3+ -> 0 (SH0).
+pub fn optimize_ply_3dgs_high_precision(ply: &mut Ply3dgs, level: u32) -> Result<(f64, f64, usize, usize), String> {
+    let (d0, d1) = optimize_ply_3dgs_lossless(ply)?;
+    let np = ply.prop_names.len();
+    let n_before = ply.n_gaussians;
+    let props_before = np;
+    let op_idx = ply.prop_names.iter().position(|p| p == "opacity");
+
+    let op_thresh: f32 = match level {
+        1 => 0.005,
+        2 => 0.01,
+        _ => 0.02,
+    };
+    let max_f_rest: usize = match level {
+        1 => 24, // SH degree 2
+        2 => 9,  // SH degree 1 (~37% of 62-prop PLY before opacity pruning)
+        _ => 0,  // SH degree 0
+    };
+
+    // Determine kept property indices
+    let mut keep_cols: Vec<usize> = Vec::with_capacity(np);
+    for (ci, name) in ply.prop_names.iter().enumerate() {
+        if matches!(name.as_str(), "nx" | "ny" | "nz") {
+            let all_zero = (0..n_before).all(|i| ply.data[i * np + ci] == 0.0);
+            if all_zero {
+                continue;
+            }
+        }
+        if let Some(rest_idx_str) = name.strip_prefix("f_rest_") {
+            if let Ok(ridx) = rest_idx_str.parse::<usize>() {
+                if ridx >= max_f_rest {
+                    continue;
+                }
+            }
+        }
+        keep_cols.push(ci);
+    }
+    if keep_cols.is_empty() {
+        return Err("PLY compression kept 0 properties".into());
+    }
+
+    let new_np = keep_cols.len();
+    let mut new_data: Vec<f32> = Vec::with_capacity(n_before * new_np);
+    let mut n_kept = 0usize;
+    for i in 0..n_before {
+        let row = &ply.data[i * np..(i + 1) * np];
+        if let Some(oi) = op_idx {
+            let logit = row[oi];
+            if !logit.is_finite() {
+                continue;
+            }
+            let sig = 1.0 / (1.0 + (-logit).exp());
+            if sig < op_thresh {
+                continue;
+            }
+        }
+        if !keep_cols.iter().all(|&ci| row[ci].is_finite()) {
+            continue;
+        }
+        for &ci in &keep_cols {
+            new_data.push(row[ci]);
+        }
+        n_kept += 1;
+    }
+
+    // Fallback: never prune a scene down to 0 splats
+    if n_kept == 0 {
+        return Ok((d0, d1, 0, props_before));
+    }
+    ply.prop_names = keep_cols.into_iter().map(|ci| ply.prop_names[ci].clone()).collect();
+    ply.n_gaussians = n_kept;
+    ply.data = new_data;
+    Ok((d0, d1, n_before - n_kept, props_before))
 }

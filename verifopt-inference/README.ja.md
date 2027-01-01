@@ -8,10 +8,10 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](../LICENSE)
 [![Why3 Proofs](https://img.shields.io/badge/Why3_形式証明-139%2F139_Valid_(公理0)-16a34a.svg)](../proofs/verifopt_complete.mlw)
-[![CUDA Kernels](https://img.shields.io/badge/CUDA_12.8-厳格_IEEE--754_(--fmad%3Dfalse)-2563eb.svg)](tools/verifopt_cuda.cu)
+[![StableHLO / PJRT](https://img.shields.io/badge/アクセラレータABI-StableHLO_MLIR_%2B_PJRT-2563eb.svg)](../verifopt-train/src/graph.rs)
 [![Platforms](https://img.shields.io/badge/対応OS-Windows_%7C_Linux-52525b.svg)](webui/README.md)
 
-VerifOpt は **テンソル構造や計算グラフを一切変更せず** にモデルの重みや空間表現を最適化するエンジンです。[`proofs/verifopt_complete.mlw`](../proofs/verifopt_complete.mlw) による **Why3 形式証明（`139 / 139 Valid`＝定理 `128` + C 抽出監査 `11`・公理 `0`）**、外部クレート 0 の **Rust + C-ABI 推論＆数値エンジン**（`verifopt-core`, `verifopt-inference`, `verifopt-cli`）、Why3 から抽出した C 検証ロジックを組み込んだ **Zero-TCB Rust ディスクバイト検証器**、**厳格 IEEE-754 CUDA 12.8 融合カーネル**、そして **外部コーパスに依存しないドメイン無差別公平キャリブレーション** を統合しています。
+VerifOpt は **テンソル構造や計算グラフを一切変更せず** にモデルの重みや空間表現を最適化するエンジンです。[`proofs/verifopt_complete.mlw`](../proofs/verifopt_complete.mlw) による **Why3 形式証明（`139 / 139 Valid`＝定理 `128` + C 抽出監査 `11`・公理 `0`）**、外部クレート 0 の **Rust + C-ABI 推論＆数値エンジン**（`verifopt-core`, `verifopt-inference`, `verifopt-cli`）、Why3 から抽出した C 検証ロジックを組み込んだ **Zero-TCB Rust ディスクバイト検証器**、**宣言的 StableHLO/PJRT C-ABI ローワリング**、そして **外部コーパスに依存しないドメイン無差別公平キャリブレーション** を統合しています。
 
 > 本ディレクトリは VerifOpt Rust + C-ABI ワークスペースの **推論** クレートです。学習は [`../verifopt-train/`](../verifopt-train/)、数値・混合量子化コアは [`../verifopt-core/`](../verifopt-core/) を共有します。以下のコマンドはリポジトリルートから実行します。
 
@@ -27,7 +27,7 @@ VerifOpt は **テンソル構造や計算グラフを一切変更せず** に�
   - 標準 Q4 や 他社基準に対し、**4-Domain OOD KLD を `-49%〜-63%` 削減**、**WT2 KLD を `-60%〜-67%` 削減** しつつ、**無改造 `llama.cpp` でプリフィル最大 `+18.4%`・デコード最大 `+6.7%` 高速化**。
   - **KV キャッシュ量子化耐性**: `Q8_0` KV（KV VRAM `-46.9%`）での KLD 変動は `+0.00004〜+0.00037` と実質ゼロ劣化。さらに **`Q4_0` KV（KV VRAM `-71.9%`）使用時でも、基準モデルの `F16` KV より `-40%` 以上低い KLD** を維持。
 - **モダリティ非依存の汎用カーネル設計**:
-  - 同一の厳格 IEEE-754 CUDA 12.8 プリミティブ（CPU/Linux 向けビット等価 PyTorch フォールバック付き）で、**LLM**（`GGUF`, 単体/分割 `Safetensors`, `MLX`, `PyTorch`, `NPZ`）、**Diffusion 画像生成**（`MOSS-Image`, `FLUX`, `SD3`, `SD-Turbo`, DiT/UNet）、**拡散言語モデル**（`basil_duodit` 等のループ型 AdaLN、LLaDA、Dream）、**3DGS**（`.ply` / `.vgs`）を統一処理。
+  - 同一の外部クレート 0 Rust + C-ABI エンジンおよびポータブル StableHLO/PJRT ローワリングで、**LLM**（`GGUF`, 単体/分割 `Safetensors`, `VOPT`, `NPZ`）、**Diffusion 画像生成**（`MOSS-Image`, `FLUX`, `SD3`, `SD-Turbo`, DiT/UNet）、**拡散言語モデル**（`basil_duodit` 等のループ型 AdaLN、LLaDA、Dream）、**3DGS**（`.ply` / `.vgs`）を統一処理。
 - **第一原理に基づくドメイン無差別公平性**:
   - 英語コーパスによるキャリブレーション過学習を排除。全語彙一様＋多スクリプト自己生成プローブ、一様タイムステップ $t \in (0, 1]$、Hessian 条件数上限 $\kappa(H) \le 2000$、最小 Fisher 下限 $\tau_{\text{fair}} = 0.15$ により、日本語・中国語・コード・数学を平等に保護。
 - **LLM・Diffusion の学習時にも活かせる可能性**:

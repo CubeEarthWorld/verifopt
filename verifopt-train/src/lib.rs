@@ -3,6 +3,7 @@
 
 pub mod density;
 pub mod engine;
+pub mod graph;
 
 use std::path::Path;
 use verifopt_core::numerics::{SparseDecayPolicy, ABI_VERSION};
@@ -628,6 +629,72 @@ pub unsafe extern "C" fn verifopt_train_compact_swiglu_file(
         }
         Err(_) => -3,
     }
+}
+
+/// Emit StableHLO MLIR (PJRT C-ABI ready, with `tf.aliasing_output` zero-copy buffer donation)
+/// for a declarative VerifOpt optimizer step over `rows x cols` weights (`is_bf16 != 0` selects
+/// BF16+Kahan, `role`: 0 = Matrix2D, 1 = NormGain1D, 2 = NoDecay).
+/// Returns 0 on success, -1 on invalid args, -2 on non-finite hyperparams, -3 if truncated.
+#[no_mangle]
+pub unsafe extern "C" fn verifopt_train_emit_stablehlo_step(
+    rows: usize,
+    cols: usize,
+    is_bf16: u8,
+    use_kahan: u8,
+    role: u32,
+    beta1: f32,
+    beta2: f32,
+    weight_decay: f32,
+    eps: f32,
+    out_buf: *mut std::os::raw::c_char,
+    out_cap: usize,
+    out_written: *mut usize,
+) -> i32 {
+    if out_buf.is_null() || out_cap == 0 || rows == 0 {
+        return -1;
+    }
+    if !beta1.is_finite() || !beta2.is_finite() || !weight_decay.is_finite() || !eps.is_finite()
+        || !(0.0 < beta1 && beta1 < 1.0)
+        || !(0.0 < beta2 && beta2 < 1.0)
+        || weight_decay < 0.0
+        || eps < 0.0
+    {
+        return -2;
+    }
+    let param_role = match role {
+        0 => graph::ParamRole::Matrix2D,
+        1 => graph::ParamRole::NormGain1D,
+        2 => graph::ParamRole::NoDecay,
+        _ => return -1,
+    };
+    let shape = if cols == 0 { vec![rows] } else { vec![rows, cols] };
+    let dtype = if is_bf16 != 0 { graph::DType::BF16 } else { graph::DType::F32 };
+    let spec = graph::ParamSpec {
+        name: "w".into(),
+        shape,
+        dtype,
+        role: param_role,
+        kahan: use_kahan != 0,
+    };
+    let built = graph::build_verifopt_step_graph(
+        &[spec],
+        graph::GraphOptHyperparams { beta1, beta2, weight_decay, eps },
+    );
+    let opt = graph::optimize_graph(&built.graph);
+    let mlir = graph::emit_stablehlo_with_aliasing(&opt, "verifopt_step", &built.aliases);
+    let bytes = mlir.as_bytes();
+    if !out_written.is_null() {
+        *out_written = bytes.len();
+    }
+    if bytes.len() + 1 > out_cap {
+        let take = out_cap - 1;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, take);
+        *(out_buf as *mut u8).add(take) = 0;
+        return -3;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf as *mut u8, bytes.len());
+    *(out_buf as *mut u8).add(bytes.len()) = 0;
+    0
 }
 
 #[cfg(test)]

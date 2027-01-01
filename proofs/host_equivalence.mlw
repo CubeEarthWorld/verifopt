@@ -1,0 +1,31 @@
+theory HostEquivalence
+  use int.Int
+  use int.EuclideanDivision
+  use map.Map
+
+  (* Both full blocks and the optional tail use the original scale slot. *)
+  goal unpack_partition :
+    forall n j:int. 0 <= j < n ->
+      let b = div j 32 in let k = mod j 32 in
+      j = 32*b+k /\ 0 <= k < 32 /\
+      (b < div n 32 \/
+       (b = div n 32 /\ k < mod n 32 /\ b = div (n+31) 32 - 1))
+
+  (* Opaque bit patterns: neither arithmetic nor reduction order changes.
+     The same invariant applies to raw-weight and normalization passes. *)
+  type bits
+  function transform bits : bits
+  function add bits bits : bits
+  function narrow bits : bits
+  predicate phase (src buf: map int bits) (i:int) =
+    forall j:int. buf[j] = (if j < i then transform src[j] else src[j])
+  goal reuse_step :
+    forall src buf: map int bits, i:int, acc:bits.
+      phase src buf i ->
+      phase src (buf[i <- transform buf[i]]) (i+1) /\
+      add acc (transform buf[i]) = add acc (transform src[i])
+  goal gather :
+    forall src buf: map int bits, n id:int.
+      phase src buf n /\ 0 <= id < n ->
+      narrow buf[id] = narrow (transform src[id])
+end

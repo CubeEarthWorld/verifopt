@@ -1,0 +1,24 @@
+module ContainerCopy
+  use int.Int
+  use int.EuclideanDivision
+  use map.Map
+
+  (* Byte layout on little-endian targets, with arbitrary bit patterns. *)
+  function le_byte int int : int
+  function native (a:map int int) (off:int) : int =
+    le_byte a[div off 4] (mod off 4)
+  lemma bounds: forall n i j:int. 0 <= i < n /\ 0 <= j < 4 ->
+    0 <= 4*i+j < 4*n
+  lemma bulk: forall a:map int int, i j:int. 0 <= i /\ 0 <= j < 4 ->
+    native a (4*i+j) = le_byte a[i] j
+  lemma coverage: forall n off:int. 0 <= off < 4*n ->
+    0 <= div off 4 < n /\ 0 <= mod off 4 < 4 /\ 4 * div off 4 + mod off 4 = off
+
+  (* Copied and borrowed values in the ordered metadata map. *)
+  function slice (data:map int int) (base:int) : map int int =
+    fun i -> data[base+i]
+  lemma metadata: forall data:map int int, base len i:int.
+    0 <= i < len -> (slice data base)[i] = data[base+i]
+  lemma duplicate: forall entries:map int (map int int), data:map int int, k b1 b2 i:int.
+    ((entries[k <- slice data b1])[k <- slice data b2])[k][i] = data[b2+i]
+end

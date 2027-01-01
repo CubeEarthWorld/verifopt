@@ -10,12 +10,35 @@
 //!   - 1/32 round-robin orthogonal-bulk spectral-ball cap (rank-collapse guard)
 //!   - Fair domain weights & PI zero-sum box projection for MoE load balancing
 
+use std::sync::Mutex;
 use verifopt_core::numerics::{
     bf16_to_f32, e8m0_inv_f32, e8m0_to_f32, f32_to_bf16_rne, f32_to_e4m3fn_fast, f32_to_e4m3fn_sr,
-    mxfp8_accum_f32_sr_impl, mxfp8_pack_block32, mxfp8_pack_f32_impl, mxfp8_unpack_f32_impl,
-    num_threads, safe_dual_po2_select_k_impl, safe_e8m0_dual_po2_interval, spectral_ball_cap_f32_impl,
-    splitmix32_dither, sr_bf16_scalar, PrecisionPolicy, SparseDecayPolicy, E4M3FN_LUT,
+    mxfp8_accum_f32_sr_impl, mxfp8_pack_block32, mxfp8_pack_block32_with_amax, mxfp8_pack_f32_impl,
+    mxfp8_unpack_f32_impl, parallel_for, safe_dual_po2_select_k_impl, safe_e8m0_dual_po2_interval,
+    spectral_ball_cap_f32_impl, splitmix32_dither, sr_bf16_scalar, PrecisionPolicy,
+    SparseDecayPolicy, E4M3FN_LUT, E4M3FN_SQ_LUT,
 };
+
+#[inline(always)]
+fn step_scalars_valid_and_active(
+    b1: f32,
+    b2: f32,
+    scale_alpha: f32,
+    step_alpha: f32,
+    wd_alpha: f32,
+    eps_fold: f32,
+    is_fin: bool,
+) -> bool {
+    // Default-RED: reject any non-finite scalar; exact lr == 0 freeze when both update & WD are 0.
+    is_fin
+        && b1.is_finite()
+        && b2.is_finite()
+        && scale_alpha.is_finite()
+        && step_alpha.is_finite()
+        && wd_alpha.is_finite()
+        && eps_fold.is_finite()
+        && !(step_alpha == 0.0 && wd_alpha == 0.0 && scale_alpha == 0.0)
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -275,7 +298,7 @@ pub fn cosine_lr(step: i32, cfg: &VerifOptConfig) -> f32 {
     (warm * base) as f32
 }
 
-/// Compute schedule scalars + trust-region clipping + finite guard in one call.
+/// Compute schedule scalars + trust-region clipping + Default-RED finite guard & exact `lr == 0` freeze.
 pub fn compute_step_scalars(
     cur_step: i32,
     cur_grad_norm_ema: f32,
@@ -283,27 +306,62 @@ pub fn compute_step_scalars(
     loss_is_finite: bool,
     cfg: &VerifOptConfig,
 ) -> VerifOptScheduleScalars {
-    let gnorm = (sq_sum_total + 1e-16).sqrt();
-    let is_fin = loss_is_finite && gnorm.is_finite();
-    let cap = (cfg.max_grad_norm as f64).min((cfg.tau_trust as f64) * (cur_grad_norm_ema as f64).max(1e-3));
-    let scale_alpha = if is_fin { (cap / gnorm.max(1e-12)).min(1.0) } else { 0.0 };
-    let new_ema = if is_fin {
-        0.90 * (cur_grad_norm_ema as f64) + 0.10 * gnorm.min(2.0 * cap)
+    let cfg_fin = cfg.lr.is_finite()
+        && cfg.min_lr.is_finite()
+        && cfg.beta1.is_finite()
+        && cfg.beta2.is_finite()
+        && cfg.eps.is_finite()
+        && cfg.weight_decay.is_finite()
+        && cfg.tau_trust.is_finite()
+        && cfg.max_grad_norm.is_finite();
+    let gnorm = if sq_sum_total.is_finite() && sq_sum_total >= 0.0 {
+        (sq_sum_total + 1e-16).sqrt()
     } else {
-        cur_grad_norm_ema as f64
+        f64::NAN
     };
-    let next_step = cur_step + i32::from(is_fin);
-    let lr = cosine_lr(next_step, cfg) as f64;
-    let t = (next_step.max(1)) as f64;
+    let is_fin = loss_is_finite && cfg_fin && gnorm.is_finite() && cur_grad_norm_ema.is_finite();
+    if !is_fin {
+        return VerifOptScheduleScalars {
+            step: cur_step,
+            is_fin: 0,
+            lr: 0.0,
+            grad_norm: gnorm as f32,
+            grad_norm_ema: cur_grad_norm_ema,
+            scale_alpha: 0.0,
+            step_alpha: 0.0,
+            wd_alpha: 0.0,
+            eps_fold: (cfg.eps.max(1e-16)),
+        };
+    }
+    let next_step_cand = cur_step + 1;
+    let lr = (cosine_lr(next_step_cand, cfg) as f64).max(0.0);
+    // Exact lr == 0 state freeze: do not advance step counter or mutate grad_norm_ema / optimizer state.
+    if lr == 0.0 {
+        return VerifOptScheduleScalars {
+            step: cur_step,
+            is_fin: 1,
+            lr: 0.0,
+            grad_norm: gnorm as f32,
+            grad_norm_ema: cur_grad_norm_ema,
+            scale_alpha: 0.0,
+            step_alpha: 0.0,
+            wd_alpha: 0.0,
+            eps_fold: (cfg.eps as f64).max(1e-16) as f32,
+        };
+    }
+    let cap = (cfg.max_grad_norm as f64).min((cfg.tau_trust as f64) * (cur_grad_norm_ema as f64).max(1e-3));
+    let scale_alpha = (cap / gnorm.max(1e-12)).min(1.0);
+    let new_ema = 0.90 * (cur_grad_norm_ema as f64) + 0.10 * gnorm.min(2.0 * cap);
+    let t = (next_step_cand.max(1)) as f64;
     let bc1 = 1.0 - (cfg.beta1 as f64).powf(t);
     let bc2 = 1.0 - (cfg.beta2 as f64).powf(t);
     let sqrt_bc2 = bc2.sqrt();
     let step_alpha = -lr * (sqrt_bc2 / bc1.max(1e-12));
-    let eps_fold = (cfg.eps as f64) * sqrt_bc2;
+    let eps_fold = ((cfg.eps as f64) * sqrt_bc2).max(1e-16);
     let wd_alpha = -lr * (cfg.weight_decay as f64);
     VerifOptScheduleScalars {
-        step: next_step,
-        is_fin: i32::from(is_fin),
+        step: next_step_cand,
+        is_fin: 1,
         lr: lr as f32,
         grad_norm: gnorm as f32,
         grad_norm_ema: new_ema as f32,
@@ -332,33 +390,40 @@ pub fn compute_fair_domain_weights_impl(
     }
     let mean_g = (sum / (nd as f64)).max(1e-8);
     let floor_v = (tau_fair as f64) * mean_g;
-    let mut floored = vec![0.0f64; nd];
+    // Reuse one buffer across phases. Common small domain sets stay on stack.
+    let mut local = [0.0f64; 64];
+    let mut heap;
+    let values = if nd <= local.len() {
+        &mut local[..nd]
+    } else {
+        heap = vec![0.0f64; nd];
+        &mut heap[..]
+    };
     let mut fsum = 0.0f64;
     for i in 0..nd {
         let v = if domain_ema[i].is_finite() { (domain_ema[i] as f64).max(floor_v) } else { floor_v };
-        floored[i] = v;
+        values[i] = v;
         fsum += v;
     }
     let fmean = (fsum / (nd as f64)).max(1e-12);
-    let mut raw = vec![0.0f64; nd];
     let mut rsum = 0.0f64;
-    for i in 0..nd {
-        let ratio = floored[i] / fmean;
+    for value in values.iter_mut() {
+        let ratio = *value / fmean;
         let rw = if (eta_fair - 0.5).abs() < 1e-6 {
             ratio.sqrt()
         } else {
             ratio.powf(eta_fair as f64)
         }
         .clamp(0.80, 1.35);
-        raw[i] = rw;
+        *value = rw;
         rsum += rw;
     }
     let rmean = (rsum / (nd as f64)).max(1e-12);
-    let norm: Vec<f32> = raw.iter().map(|&x| (x / rmean) as f32).collect();
+    for value in values.iter_mut() { *value /= rmean; }
     let n = domain_ids.len().min(out_weights.len());
     for i in 0..n {
         let id = domain_ids[i].clamp(0, (nd - 1) as i32) as usize;
-        out_weights[i] = norm[id];
+        out_weights[i] = values[id] as f32;
     }
 }
 
@@ -371,7 +436,14 @@ pub fn zero_sum_box_project_inplace(x: &mut [f32], clip_abs: f32) {
         return;
     }
     let c = clip_abs as f64;
-    let mut v = vec![0.0f64; n];
+    let mut local = [0.0f64; 64];
+    let mut heap;
+    let v: &mut [f64] = if n <= local.len() {
+        &mut local[..n]
+    } else {
+        heap = vec![0.0f64; n];
+        &mut heap[..]
+    };
     let mut vmin = f64::INFINITY;
     let mut vmax = f64::NEG_INFINITY;
     for i in 0..n {
@@ -382,13 +454,19 @@ pub fn zero_sum_box_project_inplace(x: &mut [f32], clip_abs: f32) {
     }
     let mut lo = vmin - c;
     let mut hi = vmax + c;
-    for _ in 0..64 {
+    for _ in 0..56 {
         let mid = 0.5 * (lo + hi);
-        let s: f64 = v.iter().map(|&vi| (vi - mid).clamp(-c, c)).sum();
+        let mut s = 0.0f64;
+        for &vi in v.iter() {
+            s += (vi - mid).clamp(-c, c);
+        }
         if s > 0.0 {
             lo = mid;
         } else {
             hi = mid;
+        }
+        if hi - lo <= 1e-13 * (1.0 + lo.abs().max(hi.abs())) {
+            break;
         }
     }
     let lam = 0.5 * (lo + hi);
@@ -448,22 +526,62 @@ pub fn grad_moments_matrix_bf16_impl(
     let inv_c = 1.0 / (cols as f64);
     let inv_r = 1.0 / (rows as f64);
     let mut total_sq = 0.0f64;
+    let min_rows = (32_768 / cols.max(1)).max(8);
+    let mut stack_c = [0.0f64; 2048];
+    let mut heap_c = Vec::new();
     for b in 0..b_tot {
         let g_b = &g_bf16[b * rows * cols..(b + 1) * rows * cols];
         let r_b = &mut r_obs[b * rows..(b + 1) * rows];
         let c_b = &mut c_obs[b * cols..(b + 1) * cols];
-        let mut c_acc = vec![0.0f64; cols];
-        for r in 0..rows {
-            let row = &g_b[r * cols..(r + 1) * cols];
-            let mut r_sum = 0.0f64;
-            for c in 0..cols {
-                let v = bf16_to_f32(row[c]) as f64;
-                let v2 = v * v;
-                r_sum += v2;
-                c_acc[c] += v2;
+        let c_acc: &mut [f64] = if cols <= stack_c.len() {
+            let s = &mut stack_c[..cols];
+            s.fill(0.0);
+            s
+        } else {
+            heap_c.clear();
+            heap_c.resize(cols, 0.0);
+            &mut heap_c[..]
+        };
+        if rows < min_rows * 2 {
+            for r in 0..rows {
+                let row = &g_b[r * cols..(r + 1) * cols];
+                let mut r_sum = 0.0f64;
+                for c in 0..cols {
+                    let v = bf16_to_f32(row[c]) as f64;
+                    let v2 = v * v;
+                    r_sum += v2;
+                    c_acc[c] += v2;
+                }
+                r_b[r] = (r_sum * inv_c) as f32;
+                total_sq += r_sum;
             }
-            r_b[r] = (r_sum * inv_c) as f32;
-            total_sq += r_sum;
+        } else {
+            let r_ptr = r_b.as_mut_ptr() as usize;
+            let merged = Mutex::new((0.0f64, vec![0.0f64; cols]));
+            parallel_for(rows, min_rows, |r0, r1| {
+                let mut loc_c = vec![0.0f64; cols];
+                let mut loc_sq = 0.0f64;
+                for r in r0..r1 {
+                    let row = &g_b[r * cols..(r + 1) * cols];
+                    let mut r_sum = 0.0f64;
+                    for c in 0..cols {
+                        let v = bf16_to_f32(row[c]) as f64;
+                        let v2 = v * v;
+                        r_sum += v2;
+                        loc_c[c] += v2;
+                    }
+                    unsafe { *(r_ptr as *mut f32).add(r) = (r_sum * inv_c) as f32; }
+                    loc_sq += r_sum;
+                }
+                let mut mg = merged.lock().unwrap();
+                mg.0 += loc_sq;
+                for c in 0..cols {
+                    mg.1[c] += loc_c[c];
+                }
+            });
+            let (sq_b, mc) = merged.into_inner().unwrap();
+            total_sq += sq_b;
+            c_acc.copy_from_slice(&mc);
         }
         for c in 0..cols {
             c_b[c] = (c_acc[c] * inv_r) as f32;
@@ -486,22 +604,62 @@ pub fn grad_moments_matrix_f32_impl(
     let inv_c = 1.0 / (cols as f64);
     let inv_r = 1.0 / (rows as f64);
     let mut total_sq = 0.0f64;
+    let min_rows = (32_768 / cols.max(1)).max(8);
+    let mut stack_c = [0.0f64; 2048];
+    let mut heap_c = Vec::new();
     for b in 0..b_tot {
         let g_b = &g_f32[b * rows * cols..(b + 1) * rows * cols];
         let r_b = &mut r_obs[b * rows..(b + 1) * rows];
         let c_b = &mut c_obs[b * cols..(b + 1) * cols];
-        let mut c_acc = vec![0.0f64; cols];
-        for r in 0..rows {
-            let row = &g_b[r * cols..(r + 1) * cols];
-            let mut r_sum = 0.0f64;
-            for c in 0..cols {
-                let v = row[c] as f64;
-                let v2 = v * v;
-                r_sum += v2;
-                c_acc[c] += v2;
+        let c_acc: &mut [f64] = if cols <= stack_c.len() {
+            let s = &mut stack_c[..cols];
+            s.fill(0.0);
+            s
+        } else {
+            heap_c.clear();
+            heap_c.resize(cols, 0.0);
+            &mut heap_c[..]
+        };
+        if rows < min_rows * 2 {
+            for r in 0..rows {
+                let row = &g_b[r * cols..(r + 1) * cols];
+                let mut r_sum = 0.0f64;
+                for c in 0..cols {
+                    let v = row[c] as f64;
+                    let v2 = v * v;
+                    r_sum += v2;
+                    c_acc[c] += v2;
+                }
+                r_b[r] = (r_sum * inv_c) as f32;
+                total_sq += r_sum;
             }
-            r_b[r] = (r_sum * inv_c) as f32;
-            total_sq += r_sum;
+        } else {
+            let r_ptr = r_b.as_mut_ptr() as usize;
+            let merged = Mutex::new((0.0f64, vec![0.0f64; cols]));
+            parallel_for(rows, min_rows, |r0, r1| {
+                let mut loc_c = vec![0.0f64; cols];
+                let mut loc_sq = 0.0f64;
+                for r in r0..r1 {
+                    let row = &g_b[r * cols..(r + 1) * cols];
+                    let mut r_sum = 0.0f64;
+                    for c in 0..cols {
+                        let v = row[c] as f64;
+                        let v2 = v * v;
+                        r_sum += v2;
+                        loc_c[c] += v2;
+                    }
+                    unsafe { *(r_ptr as *mut f32).add(r) = (r_sum * inv_c) as f32; }
+                    loc_sq += r_sum;
+                }
+                let mut mg = merged.lock().unwrap();
+                mg.0 += loc_sq;
+                for c in 0..cols {
+                    mg.1[c] += loc_c[c];
+                }
+            });
+            let (sq_b, mc) = merged.into_inner().unwrap();
+            total_sq += sq_b;
+            c_acc.copy_from_slice(&mc);
         }
         for c in 0..cols {
             c_b[c] = (c_acc[c] * inv_r) as f32;
@@ -526,29 +684,75 @@ pub fn grad_moments_matrix_mxfp8_impl(
     let inv_c = 1.0 / (cols as f64);
     let inv_r = 1.0 / (rows as f64);
     let mut total_sq = 0.0f64;
+    let min_rows = (32_768 / cols.max(1)).max(8);
+    let mut stack_c = [0.0f64; 2048];
+    let mut heap_c = Vec::new();
     for b in 0..b_tot {
         let gq_b = &g_q[b * rows * cols..(b + 1) * rows * cols];
         let gs_b = &g_s[b * rows * nb..(b + 1) * rows * nb];
         let r_b = &mut r_obs[b * rows..(b + 1) * rows];
         let c_b = &mut c_obs[b * cols..(b + 1) * cols];
-        let mut c_acc = vec![0.0f64; cols];
-        for r in 0..rows {
-            let qrow = &gq_b[r * cols..(r + 1) * cols];
-            let srow = &gs_b[r * nb..(r + 1) * nb];
-            let mut r_sum = 0.0f64;
-            for blk in 0..nb {
-                let c0 = blk * 32;
-                let c1 = (c0 + 32).min(cols);
-                let sc = e8m0_to_f32(srow[blk].clamp(1, 253)) as f64;
-                for c in c0..c1 {
-                    let v = (E4M3FN_LUT[qrow[c] as usize] as f64) * sc;
-                    let v2 = v * v;
-                    r_sum += v2;
-                    c_acc[c] += v2;
+        let c_acc: &mut [f64] = if cols <= stack_c.len() {
+            let s = &mut stack_c[..cols];
+            s.fill(0.0);
+            s
+        } else {
+            heap_c.clear();
+            heap_c.resize(cols, 0.0);
+            &mut heap_c[..]
+        };
+        if rows < min_rows * 2 {
+            for r in 0..rows {
+                let qrow = &gq_b[r * cols..(r + 1) * cols];
+                let srow = &gs_b[r * nb..(r + 1) * nb];
+                let mut r_sum = 0.0f64;
+                for blk in 0..nb {
+                    let c0 = blk * 32;
+                    let c1 = (c0 + 32).min(cols);
+                    let sc = e8m0_to_f32(srow[blk].clamp(1, 253)) as f64;
+                    let sc2 = sc * sc;
+                    for c in c0..c1 {
+                        let v2 = (E4M3FN_SQ_LUT[qrow[c] as usize] as f64) * sc2;
+                        r_sum += v2;
+                        c_acc[c] += v2;
+                    }
                 }
+                r_b[r] = (r_sum * inv_c) as f32;
+                total_sq += r_sum;
             }
-            r_b[r] = (r_sum * inv_c) as f32;
-            total_sq += r_sum;
+        } else {
+            let r_ptr = r_b.as_mut_ptr() as usize;
+            let merged = Mutex::new((0.0f64, vec![0.0f64; cols]));
+            parallel_for(rows, min_rows, |r0, r1| {
+                let mut loc_c = vec![0.0f64; cols];
+                let mut loc_sq = 0.0f64;
+                for r in r0..r1 {
+                    let qrow = &gq_b[r * cols..(r + 1) * cols];
+                    let srow = &gs_b[r * nb..(r + 1) * nb];
+                    let mut r_sum = 0.0f64;
+                    for blk in 0..nb {
+                        let c0 = blk * 32;
+                        let c1 = (c0 + 32).min(cols);
+                        let sc = e8m0_to_f32(srow[blk].clamp(1, 253)) as f64;
+                        let sc2 = sc * sc;
+                        for c in c0..c1 {
+                            let v2 = (E4M3FN_SQ_LUT[qrow[c] as usize] as f64) * sc2;
+                            r_sum += v2;
+                            loc_c[c] += v2;
+                        }
+                    }
+                    unsafe { *(r_ptr as *mut f32).add(r) = (r_sum * inv_c) as f32; }
+                    loc_sq += r_sum;
+                }
+                let mut mg = merged.lock().unwrap();
+                mg.0 += loc_sq;
+                for c in 0..cols {
+                    mg.1[c] += loc_c[c];
+                }
+            });
+            let (sq_b, mc) = merged.into_inner().unwrap();
+            total_sq += sq_b;
+            c_acc.copy_from_slice(&mc);
         }
         for c in 0..cols {
             c_b[c] = (c_acc[c] * inv_r) as f32;
@@ -629,18 +833,37 @@ pub fn step_matrix_bf16_inplace_impl(
     sr_seed: u32,
     is_fin: bool,
 ) {
-    if !is_fin || b_tot == 0 || rows == 0 || cols == 0 {
+    if !step_scalars_valid_and_active(b1, b2, scale_alpha, step_alpha, wd_alpha, eps_fold, is_fin)
+        || b_tot == 0
+        || rows == 0
+        || cols == 0
+    {
         return;
     }
+    let eps_safe = eps_fold.max(1e-16);
     let alpha_sq = scale_alpha * scale_alpha;
     let inv_rm = update_adafactor_v(v1, v2, r_obs, c_obs, b_tot, rows, cols, b2, alpha_sq);
-    let c_sqrt: Vec<f32> = v2.iter().map(|&x| x.sqrt()).collect();
+    let mut c_sqrt_stack = [0.0f32; 2048];
+    let mut c_sqrt_heap = Vec::new();
+    let c_sqrt: &[f32] = if v2.len() <= c_sqrt_stack.len() {
+        for i in 0..v2.len() { c_sqrt_stack[i] = v2[i].sqrt(); }
+        &c_sqrt_stack[..v2.len()]
+    } else {
+        c_sqrt_heap.extend(v2.iter().map(|&x| x.sqrt()));
+        &c_sqrt_heap[..]
+    };
     let total_rows = b_tot * rows;
     let nb = (cols + 31) / 32;
     let om_b1 = 1.0 - b1;
     let quant_seed = sr_seed ^ 0x9E37_79B9;
 
-    let process_rows = |r_start: usize, r_end: usize, w_ptr: usize, kc_ptr: usize, mc_ptr: usize, ms_ptr: usize| {
+    let w_ptr = w_bf16.as_mut_ptr() as usize;
+    let kc_ptr = kahan_c.as_deref_mut().map(|s| s.as_mut_ptr() as usize).unwrap_or(0);
+    let mc_ptr = m_e4m3.as_mut_ptr() as usize;
+    let ms_ptr = m_e8m0.as_mut_ptr() as usize;
+    let min_rows = (16_384 / cols.max(1)).max(4);
+
+    parallel_for(total_rows, min_rows, |r_start, r_end| {
         let mut m_blk = [0.0f32; 32];
         for gr in r_start..r_end {
             let b = gr / rows;
@@ -665,6 +888,7 @@ pub fn step_matrix_bf16_inplace_impl(
                     GradSource::Mxfp8(_, gs) => e8m0_to_f32(gs[gr * nb + blk].clamp(1, 253)),
                     _ => 1.0,
                 };
+                let mut m_amax = 0.0f32;
                 for j in 0..blen {
                     let c = c0 + j;
                     let g_val = match grad {
@@ -675,7 +899,11 @@ pub fn step_matrix_bf16_inplace_impl(
                     let m_prev = E4M3FN_LUT[mc_row[c] as usize] * m_sc;
                     let m_cur = b1 * m_prev + om_b1 * g_val;
                     m_blk[j] = m_cur;
-                    let denom = r_sqrt * c_sq_b[c] + eps_fold;
+                    if m_cur.is_finite() {
+                        let am = m_cur.abs();
+                        if am > m_amax { m_amax = am; }
+                    }
+                    let denom = r_sqrt * c_sq_b[c] + eps_safe;
                     let w_f = bf16_to_f32(w_row[c]);
                     let mut upd = step_alpha * (m_cur / denom);
                     if has_wd {
@@ -694,39 +922,17 @@ pub fn step_matrix_bf16_inplace_impl(
                         w_row[c] = sr_bf16_scalar(w_f + upd, d);
                     }
                 }
-                ms_row[blk] = mxfp8_pack_block32(
+                ms_row[blk] = mxfp8_pack_block32_with_amax(
                     &m_blk[..blen],
                     &mut mc_row[c0..c1],
+                    m_amax,
                     true,
                     quant_seed,
                     row_off.wrapping_add(c0 as u32),
                 );
             }
         }
-    };
-
-    let w_ptr = w_bf16.as_mut_ptr() as usize;
-    let kc_ptr = kahan_c.as_deref_mut().map(|s| s.as_mut_ptr() as usize).unwrap_or(0);
-    let mc_ptr = m_e4m3.as_mut_ptr() as usize;
-    let ms_ptr = m_e8m0.as_mut_ptr() as usize;
-
-    if total_rows * cols < 65_536 || total_rows < 4 {
-        process_rows(0, total_rows, w_ptr, kc_ptr, mc_ptr, ms_ptr);
-    } else {
-        let nt = num_threads().min(total_rows);
-        let rpt = (total_rows + nt - 1) / nt;
-        std::thread::scope(|sc| {
-            let mut hs = Vec::with_capacity(nt);
-            let mut r0 = 0usize;
-            while r0 < total_rows {
-                let r1 = (r0 + rpt).min(total_rows);
-                let rs = r0;
-                r0 = r1;
-                hs.push(sc.spawn(move || process_rows(rs, r1, w_ptr, kc_ptr, mc_ptr, ms_ptr)));
-            }
-            for h in hs { h.join().unwrap(); }
-        });
-    }
+    });
 }
 
 /// Single-pass in-place **Resident Block-32 MXFP8 + Unbiased 20-bit SR-E4M3FN** weight update!
@@ -756,18 +962,37 @@ pub fn step_matrix_mxfp8_resident_inplace_impl(
     sr_seed: u32,
     is_fin: bool,
 ) {
-    if !is_fin || b_tot == 0 || rows == 0 || cols == 0 {
+    if !step_scalars_valid_and_active(b1, b2, scale_alpha, step_alpha, wd_alpha, eps_fold, is_fin)
+        || b_tot == 0
+        || rows == 0
+        || cols == 0
+    {
         return;
     }
+    let eps_safe = eps_fold.max(1e-16);
     let alpha_sq = scale_alpha * scale_alpha;
     let inv_rm = update_adafactor_v(v1, v2, r_obs, c_obs, b_tot, rows, cols, b2, alpha_sq);
-    let c_sqrt: Vec<f32> = v2.iter().map(|&x| x.sqrt()).collect();
+    let mut c_sqrt_stack = [0.0f32; 2048];
+    let mut c_sqrt_heap = Vec::new();
+    let c_sqrt: &[f32] = if v2.len() <= c_sqrt_stack.len() {
+        for i in 0..v2.len() { c_sqrt_stack[i] = v2[i].sqrt(); }
+        &c_sqrt_stack[..v2.len()]
+    } else {
+        c_sqrt_heap.extend(v2.iter().map(|&x| x.sqrt()));
+        &c_sqrt_heap[..]
+    };
     let total_rows = b_tot * rows;
     let nb = (cols + 31) / 32;
     let om_b1 = 1.0 - b1;
     let m_seed = sr_seed ^ 0x9E37_79B9;
 
-    let process_rows = |r_start: usize, r_end: usize, wq_ptr: usize, ws_ptr: usize, mq_ptr: usize, ms_ptr: usize| {
+    let wq_ptr = w_e4m3.as_mut_ptr() as usize;
+    let ws_ptr = w_e8m0.as_mut_ptr() as usize;
+    let mq_ptr = m_e4m3.as_mut_ptr() as usize;
+    let ms_ptr = m_e8m0.as_mut_ptr() as usize;
+    let min_rows = (16_384 / cols.max(1)).max(4);
+
+    parallel_for(total_rows, min_rows, |r_start, r_end| {
         let mut w_blk = [0.0f32; 32];
         let mut m_blk = [0.0f32; 32];
         for gr in r_start..r_end {
@@ -790,6 +1015,8 @@ pub fn step_matrix_mxfp8_resident_inplace_impl(
                     GradSource::Mxfp8(_, gs) => e8m0_to_f32(gs[gr * nb + blk].clamp(1, 253)),
                     _ => 1.0,
                 };
+                let mut w_amax = 0.0f32;
+                let mut m_amax = 0.0f32;
                 for j in 0..blen {
                     let c = c0 + j;
                     let g_val = match grad {
@@ -800,43 +1027,29 @@ pub fn step_matrix_mxfp8_resident_inplace_impl(
                     let m_prev = E4M3FN_LUT[mq_row[c] as usize] * m_sc;
                     let m_cur = b1 * m_prev + om_b1 * g_val;
                     m_blk[j] = m_cur;
-                    let denom = r_sqrt * c_sq_b[c] + eps_fold;
+                    if m_cur.is_finite() {
+                        let am = m_cur.abs();
+                        if am > m_amax { m_amax = am; }
+                    }
+                    let denom = r_sqrt * c_sq_b[c] + eps_safe;
                     let w_f = E4M3FN_LUT[wq_row[c] as usize] * w_sc;
                     let mut upd = step_alpha * (m_cur / denom);
                     if has_wd {
                         upd += wd_alpha * w_f;
                     }
-                    w_blk[j] = w_f + upd;
+                    let w_new = w_f + upd;
+                    w_blk[j] = w_new;
+                    if w_new.is_finite() {
+                        let aw = w_new.abs();
+                        if aw > w_amax { w_amax = aw; }
+                    }
                 }
                 let blk_off = row_off.wrapping_add(c0 as u32);
-                ws_row[blk] = mxfp8_pack_block32(&w_blk[..blen], &mut wq_row[c0..c1], true, sr_seed, blk_off);
-                ms_row[blk] = mxfp8_pack_block32(&m_blk[..blen], &mut mq_row[c0..c1], true, m_seed, blk_off);
+                ws_row[blk] = mxfp8_pack_block32_with_amax(&w_blk[..blen], &mut wq_row[c0..c1], w_amax, true, sr_seed, blk_off);
+                ms_row[blk] = mxfp8_pack_block32_with_amax(&m_blk[..blen], &mut mq_row[c0..c1], m_amax, true, m_seed, blk_off);
             }
         }
-    };
-
-    let wq_ptr = w_e4m3.as_mut_ptr() as usize;
-    let ws_ptr = w_e8m0.as_mut_ptr() as usize;
-    let mq_ptr = m_e4m3.as_mut_ptr() as usize;
-    let ms_ptr = m_e8m0.as_mut_ptr() as usize;
-
-    if total_rows * cols < 65_536 || total_rows < 4 {
-        process_rows(0, total_rows, wq_ptr, ws_ptr, mq_ptr, ms_ptr);
-    } else {
-        let nt = num_threads().min(total_rows);
-        let rpt = (total_rows + nt - 1) / nt;
-        std::thread::scope(|sc| {
-            let mut hs = Vec::with_capacity(nt);
-            let mut r0 = 0usize;
-            while r0 < total_rows {
-                let r1 = (r0 + rpt).min(total_rows);
-                let rs = r0;
-                r0 = r1;
-                hs.push(sc.spawn(move || process_rows(rs, r1, wq_ptr, ws_ptr, mq_ptr, ms_ptr)));
-            }
-            for h in hs { h.join().unwrap(); }
-        });
-    }
+    });
 }
 
 /// Single-pass 1D/vector/norm update (F32 or BF16 weights with full F32 `m`, `v`).
@@ -856,9 +1069,10 @@ pub fn step_vec_f32_inplace_impl(
     is_norm: bool,
     is_fin: bool,
 ) {
-    if !is_fin {
+    if !step_scalars_valid_and_active(b1, b2, scale_alpha, step_alpha, wd_alpha, eps_fold, is_fin) {
         return;
     }
+    let eps_safe = eps_fold.max(1e-16);
     let n = w_f32.len().min(g_f32.len()).min(m_f32.len()).min(v_f32.len());
     let om_b1 = 1.0 - b1;
     let om_b2 = 1.0 - b2;
@@ -869,7 +1083,7 @@ pub fn step_vec_f32_inplace_impl(
         m_f32[i] = mc;
         v_f32[i] = vc;
         let wf = w_f32[i];
-        let mut upd = step_alpha * (mc / (vc.sqrt() + eps_fold));
+        let mut upd = step_alpha * (mc / (vc.sqrt() + eps_safe));
         if has_wd {
             upd += wd_alpha * wf;
         }
@@ -901,9 +1115,10 @@ pub fn step_vec_bf16_inplace_impl(
     sr_seed: u32,
     is_fin: bool,
 ) {
-    if !is_fin {
+    if !step_scalars_valid_and_active(b1, b2, scale_alpha, step_alpha, wd_alpha, eps_fold, is_fin) {
         return;
     }
+    let eps_safe = eps_fold.max(1e-16);
     let n = w_bf16.len().min(g_bf16.len()).min(m_f32.len()).min(v_f32.len());
     let om_b1 = 1.0 - b1;
     let om_b2 = 1.0 - b2;
@@ -914,7 +1129,7 @@ pub fn step_vec_bf16_inplace_impl(
         m_f32[i] = mc;
         v_f32[i] = vc;
         let wf = bf16_to_f32(w_bf16[i]);
-        let mut upd = step_alpha * (mc / (vc.sqrt() + eps_fold));
+        let mut upd = step_alpha * (mc / (vc.sqrt() + eps_safe));
         if has_wd {
             upd += wd_alpha * wf;
         }
@@ -976,9 +1191,14 @@ pub fn step_sparse_banks_f32_inplace_impl(
     max_idle_wd_steps: i32,
     is_fin: bool,
 ) -> usize {
-    if !is_fin || b_tot == 0 || rows == 0 || cols == 0 {
+    if !step_scalars_valid_and_active(b1, b2, scale_alpha, step_alpha, wd_alpha, eps_fold, is_fin)
+        || b_tot == 0
+        || rows == 0
+        || cols == 0
+    {
         return 0;
     }
+    let eps_safe = eps_fold.max(1e-16);
     let alpha_sq = scale_alpha * scale_alpha;
     let om_b1 = 1.0 - b1;
     let om_b2 = 1.0 - b2;
@@ -1025,7 +1245,7 @@ pub fn step_sparse_banks_f32_inplace_impl(
                 let g_val = gb[idx] * scale_alpha;
                 let m_cur = b1 * (mb[idx] * m_delay) + om_b1 * g_val;
                 mb[idx] = m_cur;
-                let denom = r_sq * v2_b[c].sqrt() + eps_fold;
+                let denom = r_sq * v2_b[c].sqrt() + eps_safe;
                 let wf = wb[idx];
                 let w_dec = if has_wd { wf * wd_delay } else { wf };
                 let mut upd = (w_dec - wf) + step_alpha * (m_cur / denom);
@@ -1117,9 +1337,14 @@ pub fn step_sparse_banks_mxfp8_resident_inplace_impl(
     sr_seed: u32,
     is_fin: bool,
 ) -> usize {
-    if !is_fin || b_tot == 0 || rows == 0 || cols == 0 {
+    if !step_scalars_valid_and_active(b1, b2, scale_alpha, step_alpha, wd_alpha, eps_fold, is_fin)
+        || b_tot == 0
+        || rows == 0
+        || cols == 0
+    {
         return 0;
     }
+    let eps_safe = eps_fold.max(1e-16);
     let nb = (cols + 31) / 32;
     let alpha_sq = scale_alpha * scale_alpha;
     let om_b1 = 1.0 - b1;
@@ -1174,6 +1399,8 @@ pub fn step_sparse_banks_mxfp8_resident_inplace_impl(
                     GradSource::Mxfp8(_, gs) => e8m0_to_f32(gs[gr * nb + blk].clamp(1, 253)),
                     _ => 1.0,
                 };
+                let mut w_amax = 0.0f32;
+                let mut m_amax = 0.0f32;
                 for j in 0..blen {
                     let c = c0 + j;
                     let g_val = match grad {
@@ -1183,18 +1410,27 @@ pub fn step_sparse_banks_mxfp8_resident_inplace_impl(
                     } * scale_alpha;
                     let m_cur = b1 * (E4M3FN_LUT[mq_row[c] as usize] * m_sc * m_delay) + om_b1 * g_val;
                     m_blk[j] = m_cur;
-                    let denom = r_sq * v2_b[c].sqrt() + eps_fold;
+                    if m_cur.is_finite() {
+                        let am = m_cur.abs();
+                        if am > m_amax { m_amax = am; }
+                    }
+                    let denom = r_sq * v2_b[c].sqrt() + eps_safe;
                     let wf = E4M3FN_LUT[wq_row[c] as usize] * w_sc;
                     let w_dec = if has_wd { wf * wd_delay } else { wf };
                     let mut upd = (w_dec - wf) + step_alpha * (m_cur / denom);
                     if has_wd {
                         upd += wd_alpha * w_dec;
                     }
-                    w_blk[j] = wf + upd;
+                    let wn = wf + upd;
+                    w_blk[j] = wn;
+                    if wn.is_finite() {
+                        let aw = wn.abs();
+                        if aw > w_amax { w_amax = aw; }
+                    }
                 }
                 let blk_off = row_off.wrapping_add(c0 as u32);
-                ws_row[blk] = mxfp8_pack_block32(&w_blk[..blen], &mut wq_row[c0..c1], true, sr_seed, blk_off);
-                ms_row[blk] = mxfp8_pack_block32(&m_blk[..blen], &mut mq_row[c0..c1], true, m_seed, blk_off);
+                ws_row[blk] = mxfp8_pack_block32_with_amax(&w_blk[..blen], &mut wq_row[c0..c1], w_amax, true, sr_seed, blk_off);
+                ms_row[blk] = mxfp8_pack_block32_with_amax(&m_blk[..blen], &mut mq_row[c0..c1], m_amax, true, m_seed, blk_off);
             }
         }
         last_step[b] = next_step;

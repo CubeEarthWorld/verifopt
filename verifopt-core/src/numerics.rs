@@ -10,7 +10,8 @@
 //!   - Dual Po2 SwiGLU equilibration (F32 / BF16), dead-SwiGLU detector, 1D WD cancellation
 //!   - Fair Fisher importance floor, orthogonal-bulk relative spectral cap, Cayley SO(d), WHT, Cholesky-LDLQ
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 pub const ABI_VERSION: u32 = 10100;
 pub const BF16_MIN_NORMAL_F32: f32 = 1.17549435e-38_f32; // 2^-126 exact (0x00800000)
@@ -100,6 +101,161 @@ pub fn num_threads() -> usize {
     })
 }
 
+/// Zero-dependency persistent worker pool for low-latency data-parallel loops.
+/// Eliminates per-call OS thread spawn overhead (~500-800 us on Windows).
+struct PoolJob {
+    func: Option<unsafe fn(*const (), usize, usize)>,
+    ctx: usize,
+    total: usize,
+    chunks: usize,
+    gen: usize,
+}
+
+struct ThreadPool {
+    n_threads: usize,
+    dispatch_lock: Mutex<()>,
+    state: Mutex<PoolJob>,
+    wake_workers: Condvar,
+    remaining: AtomicUsize,
+    done_lock: Mutex<()>,
+    done_cv: Condvar,
+}
+
+impl ThreadPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<ThreadPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let n_threads = num_threads();
+            let pool = ThreadPool {
+                n_threads,
+                dispatch_lock: Mutex::new(()),
+                state: Mutex::new(PoolJob {
+                    func: None,
+                    ctx: 0,
+                    total: 0,
+                    chunks: 0,
+                    gen: 0,
+                }),
+                wake_workers: Condvar::new(),
+                remaining: AtomicUsize::new(0),
+                done_lock: Mutex::new(()),
+                done_cv: Condvar::new(),
+            };
+            pool
+        })
+    }
+
+    fn ensure_started(&'static self) {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            for wid in 1..self.n_threads {
+                let _ = std::thread::Builder::new()
+                    .name(format!("verifopt-w{wid}"))
+                    .spawn(move || self.worker_loop(wid));
+            }
+        });
+    }
+
+    fn worker_loop(&self, wid: usize) {
+        let mut last_gen = 0usize;
+        loop {
+            let (func, ctx, total, chunks, cur_gen) = {
+                let mut guard = self.state.lock().unwrap();
+                while guard.gen == last_gen {
+                    guard = self.wake_workers.wait(guard).unwrap();
+                }
+                (guard.func, guard.ctx, guard.total, guard.chunks, guard.gen)
+            };
+            last_gen = cur_gen;
+            if let Some(f) = func {
+                if wid < chunks {
+                    let csz = (total + chunks - 1) / chunks;
+                    let start = (wid * csz).min(total);
+                    let end = (start + csz).min(total);
+                    if start < end {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                            f(ctx as *const (), start, end);
+                        }));
+                    }
+                    if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let _g = self.done_lock.lock().unwrap();
+                        self.done_cv.notify_one();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Execute `f(start, end)` across disjoint sub-ranges partitioning `0..total` using persistent workers.
+/// Falls back to direct serial execution for small workloads, single-core hosts, or nested calls.
+#[inline]
+pub fn parallel_for<F>(total: usize, min_work_per_thread: usize, f: F)
+where
+    F: Fn(usize, usize) + Sync,
+{
+    if total == 0 {
+        return;
+    }
+    let pool = ThreadPool::global();
+    let max_chunks = (total / min_work_per_thread.max(1)).min(pool.n_threads);
+    if max_chunks <= 1 {
+        f(0, total);
+        return;
+    }
+    let Ok(_dispatch_guard) = pool.dispatch_lock.try_lock() else {
+        f(0, total);
+        return;
+    };
+    pool.ensure_started();
+
+    unsafe fn trampoline<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
+        let f = &*(ctx as *const F);
+        f(start, end);
+    }
+
+    let chunks = max_chunks;
+    let csz = (total + chunks - 1) / chunks;
+    let active_chunks = (total + csz - 1) / csz;
+    if active_chunks <= 1 {
+        f(0, total);
+        return;
+    }
+
+    struct JoinGuard<'a>(&'a ThreadPool);
+    impl Drop for JoinGuard<'_> {
+        fn drop(&mut self) {
+            for _ in 0..256 {
+                if self.0.remaining.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+            let mut dg = self.0.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+            while self.0.remaining.load(Ordering::Acquire) != 0 {
+                dg = self.0.done_cv.wait(dg).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    let workers_needed = active_chunks - 1;
+    pool.remaining.store(workers_needed, Ordering::Release);
+    {
+        let mut st = pool.state.lock().unwrap();
+        st.func = Some(trampoline::<F>);
+        st.ctx = (&f as *const F) as usize;
+        st.total = total;
+        st.chunks = active_chunks;
+        st.gen = st.gen.wrapping_add(1);
+    }
+    let _join = JoinGuard(pool);
+    pool.wake_workers.notify_all();
+
+    // Calling thread executes chunk 0 directly; `_join` guarantees workers finish even if `f` panics.
+    let end0 = csz.min(total);
+    f(0, end0);
+}
+
 /// Compile-time exact OCP FP8 E4M3FN decode LUT (256 entries, L1-resident, zero runtime init).
 pub const E4M3FN_LUT: [f32; 256] = {
     let mut lut = [0.0f32; 256];
@@ -117,6 +273,18 @@ pub const E4M3FN_LUT: [f32; 256] = {
         } else {
             f32::from_bits(sign_bit | ((e + 120) << 23) | (m << 20))
         };
+        i += 1;
+    }
+    lut
+};
+
+/// Compile-time exact squared OCP FP8 E4M3FN LUT (`E4M3FN_LUT[i]^2`, exact in f32).
+pub const E4M3FN_SQ_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let v = E4M3FN_LUT[i];
+        lut[i] = v * v;
         i += 1;
     }
     lut
@@ -402,6 +570,37 @@ pub fn e8m0_to_f32_half(e: u8) -> f32 {
 // Blackwell Native Block-32 MXFP8 (VEC32_UE8M0) Pack / Unpack / SR / Swizzle
 // ============================================================================
 
+/// Pack a single <=32-element block to OCP MXFP8 (E4M3FN + E8M0) given precomputed finite `amax`.
+/// Eliminates the redundant `amax` scan in fused optimizer/accumulator loops.
+#[inline(always)]
+pub fn mxfp8_pack_block32_with_amax(
+    src: &[f32],
+    out_q: &mut [u8],
+    amax: f32,
+    use_sr: bool,
+    sr_seed: u32,
+    base_off: u32,
+) -> u8 {
+    let blen = src.len().min(32).min(out_q.len());
+    let e_u8 = e8m0_from_amax(amax);
+    let inv_s = e8m0_inv_f32(e_u8);
+    if use_sr {
+        for j in 0..blen {
+            let v = src[j];
+            let s = if v.is_finite() { v * inv_s } else { 0.0 };
+            let d = splitmix32_dither(base_off.wrapping_add(j as u32), sr_seed);
+            out_q[j] = f32_to_e4m3fn_sr(s, d);
+        }
+    } else {
+        for j in 0..blen {
+            let v = src[j];
+            let s = if v.is_finite() { v * inv_s } else { 0.0 };
+            out_q[j] = f32_to_e4m3fn_fast(s);
+        }
+    }
+    e_u8
+}
+
 /// Pack a single <=32-element block to OCP MXFP8 (E4M3FN + E8M0) with optional 20-bit SR-E4M3FN.
 #[inline]
 pub fn mxfp8_pack_block32(
@@ -422,23 +621,7 @@ pub fn mxfp8_pack_block32(
             }
         }
     }
-    let e_u8 = e8m0_from_amax(amax);
-    let inv_s = e8m0_inv_f32(e_u8);
-    if use_sr {
-        for j in 0..blen {
-            let v = src[j];
-            let s = if v.is_finite() { v * inv_s } else { 0.0 };
-            let d = splitmix32_dither(base_off.wrapping_add(j as u32), sr_seed);
-            out_q[j] = f32_to_e4m3fn_sr(s, d);
-        }
-    } else {
-        for j in 0..blen {
-            let v = src[j];
-            let s = if v.is_finite() { v * inv_s } else { 0.0 };
-            out_q[j] = f32_to_e4m3fn_fast(s);
-        }
-    }
-    e_u8
+    mxfp8_pack_block32_with_amax(&src[..blen], &mut out_q[..blen], amax, use_sr, sr_seed, base_off)
 }
 
 /// Multi-threaded Block-32 MXFP8 (`VEC32_UE8M0`) packer with optional unbiased 20-bit SR-E4M3FN.
@@ -456,12 +639,14 @@ pub fn mxfp8_pack_f32_impl(
         return;
     }
     let nb = (cols + 31) / 32;
-    let run_rows = |r0: usize, cnt: usize, q_sl: &mut [u8], s_sl: &mut [u8]| {
-        for dr in 0..cnt {
-            let r = r0 + dr;
+    let q_ptr = out_q.as_mut_ptr() as usize;
+    let s_ptr = out_s.as_mut_ptr() as usize;
+    let min_rows = (16_384 / cols.max(1)).max(4);
+    parallel_for(rows, min_rows, |r0, r1| {
+        for r in r0..r1 {
             let row_src = &src[r * cols..(r + 1) * cols];
-            let row_q = &mut q_sl[dr * cols..(dr + 1) * cols];
-            let row_s = &mut s_sl[dr * nb..(dr + 1) * nb];
+            let row_q = unsafe { std::slice::from_raw_parts_mut((q_ptr as *mut u8).add(r * cols), cols) };
+            let row_s = unsafe { std::slice::from_raw_parts_mut((s_ptr as *mut u8).add(r * nb), nb) };
             let row_off = sr_offset.wrapping_add((r * cols) as u32);
             for b in 0..nb {
                 let c0 = b * 32;
@@ -475,29 +660,7 @@ pub fn mxfp8_pack_f32_impl(
                 );
             }
         }
-    };
-    if rows * cols < 65_536 || rows < 4 {
-        run_rows(0, rows, &mut out_q[..rows * cols], &mut out_s[..rows * nb]);
-    } else {
-        let nt = num_threads().min(rows);
-        let rpt = (rows + nt - 1) / nt;
-        std::thread::scope(|sc| {
-            let mut hs = Vec::with_capacity(nt);
-            let mut r_cur = 0usize;
-            for (qc, s_c) in out_q[..rows * cols]
-                .chunks_mut(rpt * cols)
-                .zip(out_s[..rows * nb].chunks_mut(rpt * nb))
-            {
-                let cnt = qc.len() / cols;
-                let rs = r_cur;
-                r_cur += cnt;
-                hs.push(sc.spawn(move || run_rows(rs, cnt, qc, s_c)));
-            }
-            for h in hs {
-                h.join().unwrap();
-            }
-        });
-    }
+    });
 }
 
 /// Multi-threaded Block-32 MXFP8 (`VEC32_UE8M0`) unpacker to F32.
@@ -512,41 +675,29 @@ pub fn mxfp8_unpack_f32_impl(
         return;
     }
     let nb = (cols + 31) / 32;
-    let run_rows = |r0: usize, cnt: usize, dst: &mut [f32]| {
-        for dr in 0..cnt {
-            let r = r0 + dr;
+    let out_ptr = out_f32.as_mut_ptr() as usize;
+    let min_rows = (32_768 / cols.max(1)).max(4);
+    parallel_for(rows, min_rows, |r0, r1| {
+        for r in r0..r1 {
             let row_q = &q_u8[r * cols..(r + 1) * cols];
             let row_s = &s_u8[r * nb..(r + 1) * nb];
-            let row_out = &mut dst[dr * cols..(dr + 1) * cols];
-            for b in 0..nb {
-                let c0 = b * 32;
-                let c1 = (c0 + 32).min(cols);
-                let scale = e8m0_to_f32(row_s[b].clamp(1, 253));
-                for j in c0..c1 {
-                    row_out[j] = E4M3FN_LUT[row_q[j] as usize] * scale;
+            let row_out = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(r * cols), cols) };
+            let mut codes = row_q.chunks_exact(32);
+            let mut outputs = row_out.chunks_exact_mut(32);
+            for ((q, out), &s) in codes.by_ref().zip(outputs.by_ref()).zip(row_s) {
+                let scale = e8m0_to_f32(s.clamp(1, 253));
+                for j in 0..32 {
+                    out[j] = E4M3FN_LUT[q[j] as usize] * scale;
+                }
+            }
+            if !codes.remainder().is_empty() {
+                let scale = e8m0_to_f32(row_s[nb - 1].clamp(1, 253));
+                for (out, &q) in outputs.into_remainder().iter_mut().zip(codes.remainder()) {
+                    *out = E4M3FN_LUT[q as usize] * scale;
                 }
             }
         }
-    };
-    if rows * cols < 65_536 || rows < 4 {
-        run_rows(0, rows, &mut out_f32[..rows * cols]);
-    } else {
-        let nt = num_threads().min(rows);
-        let rpt = (rows + nt - 1) / nt;
-        std::thread::scope(|sc| {
-            let mut hs = Vec::with_capacity(nt);
-            let mut r_cur = 0usize;
-            for oc in out_f32[..rows * cols].chunks_mut(rpt * cols) {
-                let cnt = oc.len() / cols;
-                let rs = r_cur;
-                r_cur += cnt;
-                hs.push(sc.spawn(move || run_rows(rs, cnt, oc)));
-            }
-            for h in hs {
-                h.join().unwrap();
-            }
-        });
-    }
+    });
 }
 
 /// In-place unbiased 20-bit SR-E4M3FN Block-32 MXFP8 gradient accumulator (`1.03125 B/param`).
@@ -565,54 +716,43 @@ pub fn mxfp8_accum_f32_sr_impl(
         return;
     }
     let nb = (cols + 31) / 32;
-    let run_rows = |r0: usize, cnt: usize, q_sl: &mut [u8], s_sl: &mut [u8]| {
+    let q_ptr = q_inout.as_mut_ptr() as usize;
+    let s_ptr = s_inout.as_mut_ptr() as usize;
+    let min_rows = (16_384 / cols.max(1)).max(4);
+    parallel_for(rows, min_rows, |r0, r1| {
         let mut buf = [0.0f32; 32];
-        for dr in 0..cnt {
-            let r = r0 + dr;
+        for r in r0..r1 {
             let g_row = &g_micro_f32[r * cols..(r + 1) * cols];
-            let q_row = &mut q_sl[dr * cols..(dr + 1) * cols];
-            let s_row = &mut s_sl[dr * nb..(dr + 1) * nb];
+            let q_row = unsafe { std::slice::from_raw_parts_mut((q_ptr as *mut u8).add(r * cols), cols) };
+            let s_row = unsafe { std::slice::from_raw_parts_mut((s_ptr as *mut u8).add(r * nb), nb) };
             let row_off = sr_offset.wrapping_add((r * cols) as u32);
             for b in 0..nb {
                 let c0 = b * 32;
                 let c1 = (c0 + 32).min(cols);
                 let blen = c1 - c0;
                 let scale = e8m0_to_f32(s_row[b].clamp(1, 253));
+                let mut amax = 0.0f32;
                 for j in 0..blen {
-                    buf[j] = E4M3FN_LUT[q_row[c0 + j] as usize] * scale + g_row[c0 + j] * inv_n_acc;
+                    let v = E4M3FN_LUT[q_row[c0 + j] as usize] * scale + g_row[c0 + j] * inv_n_acc;
+                    buf[j] = v;
+                    if v.is_finite() {
+                        let av = v.abs();
+                        if av > amax {
+                            amax = av;
+                        }
+                    }
                 }
-                s_row[b] = mxfp8_pack_block32(
+                s_row[b] = mxfp8_pack_block32_with_amax(
                     &buf[..blen],
                     &mut q_row[c0..c1],
+                    amax,
                     true,
                     sr_seed,
                     row_off.wrapping_add(c0 as u32),
                 );
             }
         }
-    };
-    if rows * cols < 65_536 || rows < 4 {
-        run_rows(0, rows, &mut q_inout[..rows * cols], &mut s_inout[..rows * nb]);
-    } else {
-        let nt = num_threads().min(rows);
-        let rpt = (rows + nt - 1) / nt;
-        std::thread::scope(|sc| {
-            let mut hs = Vec::with_capacity(nt);
-            let mut r_cur = 0usize;
-            for (qc, s_c) in q_inout[..rows * cols]
-                .chunks_mut(rpt * cols)
-                .zip(s_inout[..rows * nb].chunks_mut(rpt * nb))
-            {
-                let cnt = qc.len() / cols;
-                let rs = r_cur;
-                r_cur += cnt;
-                hs.push(sc.spawn(move || run_rows(rs, cnt, qc, s_c)));
-            }
-            for h in hs {
-                h.join().unwrap();
-            }
-        });
-    }
+    });
 }
 
 /// Blackwell `tcgen05` / cuBLASLt `VEC32_UE8M0` 128x4 padded dimensions `(m_pad, k_pad)`.
@@ -1397,30 +1537,16 @@ pub fn po2_equilibrate_swiglu_bf16_impl(
 /// Bitwise unbiased SR-BF16 with SplitMix32 dither.
 pub fn sr_bf16_round_f32_impl(input_f32: &[f32], seed: u32, offset: u32, out_bf16_bits: &mut [u16]) {
     let n = input_f32.len().min(out_bf16_bits.len());
-    let run_slice = |inp: &[f32], out: &mut [u16], base_off: u32| {
+    let out_ptr = out_bf16_bits.as_mut_ptr() as usize;
+    parallel_for(n, 32_768, |i0, i1| {
+        let inp = &input_f32[i0..i1];
+        let out = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u16).add(i0), i1 - i0) };
+        let base_off = offset.wrapping_add(i0 as u32);
         for i in 0..out.len() {
             let d = splitmix32_dither(base_off.wrapping_add(i as u32), seed);
             out[i] = sr_bf16_scalar(inp[i], d);
         }
-    };
-    if n < 262_144 {
-        run_slice(&input_f32[..n], &mut out_bf16_bits[..n], offset);
-    } else {
-        let nt = num_threads();
-        let ch = (n + nt - 1) / nt;
-        std::thread::scope(|s| {
-            let mut hs = Vec::with_capacity(nt);
-            let mut off_cur = offset;
-            for (ic, oc) in input_f32[..n].chunks(ch).zip(out_bf16_bits[..n].chunks_mut(ch)) {
-                let my_off = off_cur;
-                off_cur = off_cur.wrapping_add(oc.len() as u32);
-                hs.push(s.spawn(move || run_slice(ic, oc, my_off)));
-            }
-            for h in hs {
-                h.join().unwrap();
-            }
-        });
-    }
+    });
 }
 
 /// Exact 1D weight-decay cancellation: `p += (lr * wd) * p_old`.

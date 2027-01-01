@@ -351,6 +351,13 @@ int32_t verifopt_train_zero1_shard_range(
 int32_t verifopt_train_compact_swiglu_file(
     const char* src_path_utf8, const char* dst_path_utf8, VerifOptDensityReport* out_report
 );
+/* Emit StableHLO MLIR (PJRT C-ABI + tf.aliasing_output zero-copy buffer donation) for a
+ * declarative VerifOpt optimizer step. role: 0=Matrix2D, 1=NormGain1D, 2=NoDecay. */
+int32_t verifopt_train_emit_stablehlo_step(
+    size_t rows, size_t cols, uint8_t is_bf16, uint8_t use_kahan, uint32_t role,
+    float beta1, float beta2, float weight_decay, float eps,
+    char* out_buf, size_t out_cap, size_t* out_written
+);
 
 /* ============================================================================
  * 3. verifopt_inference C-ABI (`verifopt_inf_*`)
