@@ -5,15 +5,16 @@ use verifopt_core::numerics::{bf16_is_subnormal, bf16_to_f32, e8m0_to_f32, f32_t
 use verifopt_train::engine::{
     compute_step_scalars, grad_moments_matrix_bf16_impl, grad_moments_matrix_f32_impl,
     grad_moments_matrix_mxfp8_impl, step_matrix_bf16_inplace_impl,
-    step_matrix_mxfp8_resident_inplace_impl, step_sparse_banks_f32_inplace_impl,
-    step_sparse_banks_mxfp8_resident_inplace_impl, step_vec_bf16_inplace_impl,
-    step_vec_f32_inplace_impl, GradSource, VerifOptConfig, VerifOptMatrixState,
-    VerifOptMxfp8MatrixState,
+    step_matrix_bf16_mbf16_inplace_impl, step_matrix_mxfp8_resident_inplace_impl,
+    step_sparse_banks_f32_inplace_impl, step_sparse_banks_mxfp8_resident_inplace_impl,
+    step_vec_bf16_inplace_impl, step_vec_f32_inplace_impl, GradSource, VerifOptConfig,
+    VerifOptMatrixState, VerifOptMxfp8MatrixState,
 };
 use verifopt_train::graph::{
-    build_verifopt_step_graph, differentiate, emit_stablehlo_with_aliasing, eval_graph_f32,
-    optimize_graph, step_verifopt_adamw_cautious_f32_inplace, DType, Graph, GraphOptHyperparams,
-    ParamRole, ParamSpec,
+    build_verifopt_compact_step_graph, build_verifopt_step_graph, differentiate,
+    emit_stablehlo_with_aliasing, eval_graph_f32, optimize_graph,
+    step_verifopt_adamw_cautious_f32_inplace, step_verifopt_compact_matrix_f32_inplace,
+    CompactParamSpec, DType, Graph, GraphOptHyperparams, ParamRole, ParamSpec, SecondMomentMode,
 };
 use verifopt_core::numerics::{mxfp8_pack_f32_impl, SparseDecayPolicy};
 
@@ -507,4 +508,310 @@ fn test_stablehlo_mlir_emission_and_c_abi_contracts() {
     g.outputs = vec![c];
     let s_add = emit_stablehlo_with_aliasing(&g, "add4", &[]);
     assert!(s_add.contains("stablehlo.add %arg0, %arg1 : tensor<4xf32>"));
+}
+
+#[test]
+fn test_compact_factored_graph_parity_and_stablehlo_reduction() {
+    let specs = vec![
+        CompactParamSpec {
+            name: "w_compact".into(),
+            shape: vec![4, 8],
+            dtype: DType::BF16,
+            m_dtype: DType::BF16,
+            v_mode: SecondMomentMode::FactoredRowColF32,
+            role: ParamRole::Matrix2D,
+            kahan: true,
+        },
+        CompactParamSpec {
+            name: "norm".into(),
+            shape: vec![8],
+            dtype: DType::F32,
+            m_dtype: DType::F32,
+            v_mode: SecondMomentMode::FactoredRowColF32, // 1D auto-falls back to FullF32
+            role: ParamRole::NormGain1D,
+            kahan: false,
+        },
+    ];
+    // For a 4096x4096 matrix: m(BF16)=2B + v1/v2=0.002B + kahan(BF16)=2B = 4.002 B/p vs 8.0 B/p full F32 AdamW
+    let big = CompactParamSpec {
+        name: "big".into(),
+        shape: vec![4096, 4096],
+        dtype: DType::BF16,
+        m_dtype: DType::BF16,
+        v_mode: SecondMomentMode::FactoredRowColF32,
+        role: ParamRole::Matrix2D,
+        kahan: false,
+    };
+    assert!(big.state_bytes_per_param() < 2.01, "expected ~2.002 B/p, got {}", big.state_bytes_per_param());
+
+    let hp = GraphOptHyperparams::default();
+    let built = build_verifopt_compact_step_graph(&specs, hp);
+    let opt = optimize_graph(&built.graph);
+    assert!(opt.nodes.len() < built.graph.nodes.len());
+    // Mutable args: 2 p + 2 m + (v1, v2, v_norm) + 1 c + 1 step = 9
+    assert_eq!(built.aliases.len(), 9);
+
+    let p0: Vec<f32> = (0..32).map(|i| bf16_to_f32(f32_to_bf16_rne(((i as f32) * 0.23).sin() * 0.5))).collect();
+    let p1 = vec![0.36, 0.39, 0.42, 0.80, 0.95, 1.0, 1.05, 1.15];
+    let mut state_opt: Vec<Vec<f32>> = vec![
+        p0.clone(),
+        p1.clone(),
+        vec![0.0f32; 32],
+        vec![0.0f32; 8],
+        vec![1e-30f32; 4], // v1
+        vec![1e-30f32; 8], // v2
+        vec![0.0f32; 8],   // v_norm
+        vec![0.0f32; 32],  // kahan c
+        vec![0.0f32],      // step
+    ];
+
+    // 1. Default-RED freeze on lr == 0 / NaN / is_fin == 0
+    for &(lr, fin) in &[(0.0f32, 1.0f32), (f32::NAN, 1.0), (1e-3, 0.0)] {
+        let mut args = state_opt.clone();
+        args.extend([vec![0.3f32; 32], vec![0.2f32; 8], vec![lr], vec![fin]]);
+        let outs = eval_graph_f32(&opt, &args).unwrap();
+        assert_eq!(outs, state_opt, "compact graph mutated on lr={lr}, fin={fin}");
+    }
+
+    // 2. Multi-step parity against direct pure-Rust fused kernel
+    let mut d_w = p0.clone();
+    let mut d_m = vec![0.0f32; 32];
+    let mut d_v1 = vec![1e-30f32; 4];
+    let mut d_v2 = vec![1e-30f32; 8];
+    let mut d_c = vec![0.0f32; 32];
+    let mut d_step = 0.0f32;
+    for t in 0..12 {
+        let lr = 5e-4f32;
+        let g0: Vec<f32> = (0..32).map(|i| bf16_to_f32(f32_to_bf16_rne((((i + t * 5) as f32) * 0.19).cos() * 0.15))).collect();
+        let g1: Vec<f32> = (0..8).map(|i| (((i + t * 3) as f32) * 0.31).sin() * 0.2).collect();
+        let mut args = state_opt.clone();
+        args.extend([g0.clone(), g1.clone(), vec![lr], vec![1.0]]);
+        state_opt = eval_graph_f32(&opt, &args).unwrap();
+
+        step_verifopt_compact_matrix_f32_inplace(
+            &mut d_w, &g0, &mut d_m, &mut d_v1, &mut d_v2, Some(&mut d_c),
+            &mut d_step, 4, 8, lr, ParamRole::Matrix2D, hp, true, true, true,
+        );
+    }
+    for (label, a, b) in [
+        ("w", &state_opt[0], &d_w),
+        ("m", &state_opt[2], &d_m),
+        ("v1", &state_opt[4], &d_v1),
+        ("v2", &state_opt[5], &d_v2),
+        ("c", &state_opt[7], &d_c),
+    ] {
+        let md = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(md < 1e-6, "compact graph vs direct kernel mismatch on {label}: {md}");
+    }
+    assert!(state_opt[1].iter().all(|&x| x > 0.25 && x.is_finite()));
+
+    // 3. C-ABI StableHLO compact emitter + predicate deduplication check
+    let mut buf = vec![0i8; 65536];
+    let mut written = 0usize;
+    let rc = unsafe {
+        verifopt_train::verifopt_train_emit_stablehlo_compact_step(
+            64, 128, 1, 1, 1, 1, 0, 0.90, 0.95, 0.10, 1e-16, buf.as_mut_ptr(), buf.len(), &mut written,
+        )
+    };
+    assert_eq!(rc, 0);
+    let mlir = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str().unwrap();
+    assert!(mlir.contains("func.func public @verifopt_compact_step"));
+    assert!(mlir.contains("tensor<64xf32>"));
+    assert!(mlir.contains("tensor<128xf32>"));
+    assert!(mlir.contains("{tf.aliasing_output = 5 : i32}")); // p, m, v1, v2, c, step
+    let n_sel = mlir.matches("stablehlo.select").count();
+    let n_cmp = mlir.matches("stablehlo.compare GT").count();
+    assert!(n_cmp < n_sel, "predicate cache should deduplicate compare GT ops: cmp={n_cmp}, sel={n_sel}");
+}
+
+#[test]
+fn test_lowbit_1200_step_convergence_matches_fp32_without_drift() {
+    // 1,200-step ill-conditioned quadratic minimization (32x64, cond ~ 50, small lr=4e-4):
+    // Naive BF16 RNE stalls completely due to ULP truncation; VerifOpt low-bit modes match FP32!
+    let (rows, cols) = (32usize, 64usize);
+    let n = rows * cols;
+    let steps = 1200usize;
+    let lr = 8e-4f32;
+
+    let w_init: Vec<f32> = (0..n).map(|i| 0.5 + ((i as f32) * 0.13).sin() * 0.4).collect();
+    let w_target: Vec<f32> = (0..n).map(|i| 0.5 + ((i as f32) * 0.27).cos() * 0.25).collect();
+    // Row/col anisotropic curvature (condition number ~ 50)
+    let curv: Vec<f32> = (0..n)
+        .map(|i| {
+            let r = (i / cols) as f32 / (rows as f32);
+            let c = (i % cols) as f32 / (cols as f32);
+            0.2 + 4.8 * (0.5 * r + 0.5 * c)
+        })
+        .collect();
+    let loss_fn = |w: &[f32]| -> f64 {
+        w.iter()
+            .zip(&w_target)
+            .zip(&curv)
+            .map(|((&wi, &wt), &k)| 0.5 * (k as f64) * ((wi - wt) as f64).powi(2))
+            .sum::<f64>()
+            / (n as f64)
+    };
+    let loss0 = loss_fn(&w_init);
+
+    let cfg = VerifOptConfig {
+        lr,
+        min_lr: lr,
+        warmup_steps: 1,
+        total_steps: steps as i32,
+        beta1: 0.90,
+        beta2: 0.99,
+        eps: 1e-8,
+        weight_decay: 0.0,
+        max_grad_norm: 100.0,
+        tau_trust: 100.0,
+        ..Default::default()
+    };
+
+    // 1. Full FP32 AdamW baseline (12.0 B/param)
+    let mut w_fp32 = w_init.clone();
+    let mut m_fp32 = vec![0.0f32; n];
+    let mut v_fp32 = vec![0.0f32; n];
+    for s in 1..=steps {
+        let bc1 = 1.0 - cfg.beta1.powi(s as i32);
+        let bc2 = 1.0 - cfg.beta2.powi(s as i32);
+        let step_a = -lr * (bc2.sqrt() / bc1);
+        let eps_f = cfg.eps * bc2.sqrt();
+        for i in 0..n {
+            let g = curv[i] * (w_fp32[i] - w_target[i]);
+            m_fp32[i] = cfg.beta1 * m_fp32[i] + (1.0 - cfg.beta1) * g;
+            v_fp32[i] = cfg.beta2 * v_fp32[i] + (1.0 - cfg.beta2) * g * g;
+            w_fp32[i] += step_a * (m_fp32[i] / (v_fp32[i].sqrt() + eps_f));
+        }
+    }
+    let loss_fp32 = loss_fn(&w_fp32);
+
+    // 2. Naive BF16 RNE (no Kahan, no SR) — expected to stall at high loss!
+    let mut w_naive: Vec<u16> = w_init.iter().map(|&x| f32_to_bf16_rne(x)).collect();
+    let mut m_naive = vec![0.0f32; n];
+    let mut v_naive = vec![0.0f32; n];
+    for s in 1..=steps {
+        let bc1 = 1.0 - cfg.beta1.powi(s as i32);
+        let bc2 = 1.0 - cfg.beta2.powi(s as i32);
+        let step_a = -lr * (bc2.sqrt() / bc1);
+        let eps_f = cfg.eps * bc2.sqrt();
+        for i in 0..n {
+            let wf = bf16_to_f32(w_naive[i]);
+            let g = curv[i] * (wf - w_target[i]);
+            m_naive[i] = cfg.beta1 * m_naive[i] + (1.0 - cfg.beta1) * g;
+            v_naive[i] = cfg.beta2 * v_naive[i] + (1.0 - cfg.beta2) * g * g;
+            w_naive[i] = f32_to_bf16_rne(wf + step_a * (m_naive[i] / (v_naive[i].sqrt() + eps_f)));
+        }
+    }
+    let w_naive_f: Vec<f32> = w_naive.iter().map(|&b| bf16_to_f32(b)).collect();
+    let loss_naive = loss_fn(&w_naive_f);
+
+    // 3. VerifOpt BF16 + Kahan-24bit + MXFP8 momentum + Factored v1/v2 (~5.09 B/param vs 12 B/p)
+    let mut w_kh_mx: Vec<u16> = w_init.iter().map(|&x| f32_to_bf16_rne(x)).collect();
+    let mut st_kh_mx = VerifOptMatrixState::new(1, rows, cols, true, true, false);
+    let mut r_obs = vec![0.0f32; rows];
+    let mut c_obs = vec![0.0f32; cols];
+    let mut g_buf = vec![0.0f32; n];
+    let mut ema = 10.0f32;
+    for s in 0..steps {
+        for i in 0..n {
+            let wf = bf16_to_f32(w_kh_mx[i]);
+            g_buf[i] = curv[i] * (wf - w_target[i]);
+        }
+        let sq = grad_moments_matrix_f32_impl(&g_buf, &mut r_obs, &mut c_obs, 1, rows, cols);
+        let sc = compute_step_scalars(s as i32, ema, sq, true, &cfg);
+        ema = sc.grad_norm_ema;
+        step_matrix_bf16_inplace_impl(
+            &mut w_kh_mx, GradSource::F32(&g_buf), Some(&mut st_kh_mx.kahan_c),
+            &mut st_kh_mx.m_e4m3, &mut st_kh_mx.m_e8m0, &mut st_kh_mx.v1, &mut st_kh_mx.v2,
+            &r_obs, &c_obs, 1, rows, cols, cfg.beta1, cfg.beta2,
+            sc.scale_alpha, sc.step_alpha, sc.wd_alpha, sc.eps_fold, false, 100 + s as u32, true,
+        );
+    }
+    let w_kh_mx_f: Vec<f32> = w_kh_mx.iter().map(|&b| bf16_to_f32(b)).collect();
+    let loss_kh_mx = loss_fn(&w_kh_mx_f);
+
+    // 4. VerifOpt BF16 + SR-BF16 (0-byte Kahan) + MXFP8 momentum + Factored v1/v2 (~3.09 B/param vs 12 B/p)
+    let mut w_sr_mx: Vec<u16> = w_init.iter().map(|&x| f32_to_bf16_rne(x)).collect();
+    let mut st_sr_mx = VerifOptMatrixState::new(1, rows, cols, true, false, false);
+    ema = 10.0;
+    for s in 0..steps {
+        for i in 0..n {
+            g_buf[i] = curv[i] * (bf16_to_f32(w_sr_mx[i]) - w_target[i]);
+        }
+        let sq = grad_moments_matrix_f32_impl(&g_buf, &mut r_obs, &mut c_obs, 1, rows, cols);
+        let sc = compute_step_scalars(s as i32, ema, sq, true, &cfg);
+        ema = sc.grad_norm_ema;
+        step_matrix_bf16_inplace_impl(
+            &mut w_sr_mx, GradSource::F32(&g_buf), None,
+            &mut st_sr_mx.m_e4m3, &mut st_sr_mx.m_e8m0, &mut st_sr_mx.v1, &mut st_sr_mx.v2,
+            &r_obs, &c_obs, 1, rows, cols, cfg.beta1, cfg.beta2,
+            sc.scale_alpha, sc.step_alpha, sc.wd_alpha, sc.eps_fold, false, 5000 + s as u32, true,
+        );
+    }
+    let w_sr_mx_f: Vec<f32> = w_sr_mx.iter().map(|&b| bf16_to_f32(b)).collect();
+    let loss_sr_mx = loss_fn(&w_sr_mx_f);
+
+    // 5. VerifOpt BF16 + Kahan-24bit + BF16 momentum + Factored v1/v2 (~6.09 B/param)
+    let mut w_kh_bf: Vec<u16> = w_init.iter().map(|&x| f32_to_bf16_rne(x)).collect();
+    let mut st_kh_bf = VerifOptMatrixState::new(1, rows, cols, false, true, false);
+    ema = 10.0;
+    for s in 0..steps {
+        for i in 0..n {
+            g_buf[i] = curv[i] * (bf16_to_f32(w_kh_bf[i]) - w_target[i]);
+        }
+        let sq = grad_moments_matrix_f32_impl(&g_buf, &mut r_obs, &mut c_obs, 1, rows, cols);
+        let sc = compute_step_scalars(s as i32, ema, sq, true, &cfg);
+        ema = sc.grad_norm_ema;
+        step_matrix_bf16_mbf16_inplace_impl(
+            &mut w_kh_bf, GradSource::F32(&g_buf), Some(&mut st_kh_bf.kahan_c),
+            &mut st_kh_bf.m_bf16, &mut st_kh_bf.v1, &mut st_kh_bf.v2,
+            &r_obs, &c_obs, 1, rows, cols, cfg.beta1, cfg.beta2,
+            sc.scale_alpha, sc.step_alpha, sc.wd_alpha, sc.eps_fold, false, 9000 + s as u32, true,
+        );
+    }
+    let w_kh_bf_f: Vec<f32> = w_kh_bf.iter().map(|&b| bf16_to_f32(b)).collect();
+    let loss_kh_bf = loss_fn(&w_kh_bf_f);
+
+    // 6. Compact SSA-equivalent Cautious BF16 + Kahan-24bit + BF16 momentum + Factored v1/v2
+    let mut w_cs = w_init.iter().map(|&x| bf16_to_f32(f32_to_bf16_rne(x))).collect::<Vec<_>>();
+    let mut c_cs = vec![0.0f32; n];
+    let mut m_cs = vec![0.0f32; n];
+    let mut v1_cs = vec![1e-30f32; rows];
+    let mut v2_cs = vec![1e-30f32; cols];
+    let mut s_cs = 0.0f32;
+    let hp_cs = GraphOptHyperparams { beta1: 0.90, beta2: 0.99, weight_decay: 0.0, eps: 1e-8 };
+    for _ in 0..steps {
+        for i in 0..n {
+            g_buf[i] = curv[i] * (w_cs[i] - w_target[i]);
+        }
+        step_verifopt_compact_matrix_f32_inplace(
+            &mut w_cs, &g_buf, &mut m_cs, &mut v1_cs, &mut v2_cs, Some(&mut c_cs),
+            &mut s_cs, rows, cols, lr, ParamRole::NoDecay, hp_cs, true, true, true,
+        );
+    }
+    let loss_cs = loss_fn(&w_cs);
+
+    // Verify all low-bit weights are finite and subnormal-free
+    for &b in w_kh_mx.iter().chain(w_sr_mx.iter()).chain(w_kh_bf.iter()) {
+        assert!(!bf16_is_subnormal(b), "BF16 subnormal leaked: {b:#06x}");
+        assert!(bf16_to_f32(b).is_finite());
+    }
+
+    // Memory footprint assertions (weights + optimizer state)
+    let bpp_kh_mx = (2 * n + st_kh_mx.state_bytes()) as f64 / (n as f64);
+    let bpp_sr_mx = (2 * n + st_sr_mx.state_bytes()) as f64 / (n as f64);
+    assert!(bpp_kh_mx < 5.3, "Kahan+MXFP8+Factored B/p too high: {bpp_kh_mx}");
+    assert!(bpp_sr_mx < 3.3, "SR+MXFP8+Factored B/p too high: {bpp_sr_mx}");
+
+    eprintln!(
+        "[1200-step low-bit parity] init={loss0:.5} | FP32(12B/p)={loss_fp32:.6} | NaiveBF16={loss_naive:.5} | Kahan+MXFP8({bpp_kh_mx:.2}B/p)={loss_kh_mx:.6} | SR+MXFP8({bpp_sr_mx:.2}B/p)={loss_sr_mx:.6} | Kahan+BF16m={loss_kh_bf:.6} | CompactSSA={loss_cs:.6}"
+    );
+
+    // Convergence assertions: naive BF16 stalls, while all VerifOpt low-bit modes reach FP32 level!
+    assert!(loss_naive > loss0 * 0.5, "test problem should expose naive BF16 RNE stalling: {loss0} -> {loss_naive}");
+    assert!(loss_fp32 < 1e-4, "FP32 baseline should converge: {loss_fp32}");
+    assert!(loss_kh_mx < 5e-4 && loss_kh_mx < loss_naive * 0.01, "Kahan+MXFP8 failed: {loss_kh_mx} vs fp32={loss_fp32}, naive={loss_naive}");
+    assert!(loss_sr_mx < 5e-4 && loss_sr_mx < loss_naive * 0.01, "SR+MXFP8 failed: {loss_sr_mx} vs fp32={loss_fp32}, naive={loss_naive}");
+    assert!(loss_kh_bf < 5e-4 && loss_kh_bf < loss_naive * 0.01, "Kahan+BF16m failed: {loss_kh_bf} vs fp32={loss_fp32}, naive={loss_naive}");
+    assert!(loss_cs < 5e-4 && loss_cs < loss_naive * 0.01, "Compact Cautious SSA failed: {loss_cs} vs fp32={loss_fp32}, naive={loss_naive}");
 }

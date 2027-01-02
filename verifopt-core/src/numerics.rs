@@ -512,12 +512,12 @@ pub fn f32_to_e4m3fn_sr(x: f32, dither: u32) -> u8 {
         return sign;
     }
     if abs_u < 0x3C80_0000 {
-        // Subnormal range (0, 2^-6): exact 2^9 scaling + 32-bit uniform fractional threshold
-        let scaled = (f32::from_bits(abs_u) as f64) * 512.0;
-        let mf = scaled.floor();
-        let frac = scaled - mf;
-        let u01 = (dither as f64) * (1.0 / 4294967296.0);
-        let m = (mf as u32) + u32::from(u01 < frac);
+        // Subnormal range (0, 2^-6): exact 2^9 scaling in f32 (only adds 9 to exponent) + 24-bit uniform SR
+        let scaled = f32::from_bits(abs_u) * 512.0f32;
+        let mf = scaled as u32;
+        let frac = scaled - (mf as f32);
+        let u01 = ((dither >> 8) as f32) * (1.0f32 / 16_777_216.0f32);
+        let m = mf + u32::from(u01 < frac);
         if m >= 8 {
             return sign | 0x08;
         }
@@ -584,18 +584,18 @@ pub fn mxfp8_pack_block32_with_amax(
     let blen = src.len().min(32).min(out_q.len());
     let e_u8 = e8m0_from_amax(amax);
     let inv_s = e8m0_inv_f32(e_u8);
+    let s_slice = &src[..blen];
+    let q_slice = &mut out_q[..blen];
     if use_sr {
-        for j in 0..blen {
-            let v = src[j];
+        for (j, (&v, q)) in s_slice.iter().zip(q_slice.iter_mut()).enumerate() {
             let s = if v.is_finite() { v * inv_s } else { 0.0 };
             let d = splitmix32_dither(base_off.wrapping_add(j as u32), sr_seed);
-            out_q[j] = f32_to_e4m3fn_sr(s, d);
+            *q = f32_to_e4m3fn_sr(s, d);
         }
     } else {
-        for j in 0..blen {
-            let v = src[j];
+        for (&v, q) in s_slice.iter().zip(q_slice.iter_mut()) {
             let s = if v.is_finite() { v * inv_s } else { 0.0 };
-            out_q[j] = f32_to_e4m3fn_fast(s);
+            *q = f32_to_e4m3fn_fast(s);
         }
     }
     e_u8

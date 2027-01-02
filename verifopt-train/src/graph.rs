@@ -521,13 +521,59 @@ pub fn optimize_graph(g: &Graph) -> Graph {
                     intern(&mut out, &mut cse, Op::Max(a, b), ty)
                 }
             }
+            Op::CompareGt(a, b) => {
+                if let (Some(va), Some(vb)) = (cval(&out, a), cval(&out, b)) {
+                    intern(&mut out, &mut cse, Op::ConstF32(if va > vb { 1.0 } else { 0.0 }), ty)
+                } else {
+                    intern(&mut out, &mut cse, Op::CompareGt(a, b), ty)
+                }
+            }
             Op::Select { cond, on_true, on_false } => {
                 if on_true == on_false {
                     on_true
                 } else if let Some(vc) = cval(&out, cond) {
                     if vc > 0.0 { on_true } else { on_false }
                 } else {
-                    intern(&mut out, &mut cse, Op::Select { cond, on_true, on_false }, ty)
+                    // Deduplicate nested selects with the same predicate:
+                    //   select(c, select(c, a, _), b) -> select(c, a, b)
+                    //   select(c, a, select(c, _, b)) -> select(c, a, b)
+                    let t = match out.node(on_true).op {
+                        Op::Select { cond: c2, on_true: a2, .. } if c2 == cond => a2,
+                        _ => on_true,
+                    };
+                    let f = match out.node(on_false).op {
+                        Op::Select { cond: c2, on_false: b2, .. } if c2 == cond => b2,
+                        _ => on_false,
+                    };
+                    if t == f {
+                        t
+                    } else {
+                        intern(&mut out, &mut cse, Op::Select { cond, on_true: t, on_false: f }, ty)
+                    }
+                }
+            }
+            Op::Exp(x) => {
+                if let Some(vx) = cval(&out, x) {
+                    let ev = vx.exp();
+                    if ev.is_finite() {
+                        intern(&mut out, &mut cse, Op::ConstF32(ev), ty)
+                    } else {
+                        intern(&mut out, &mut cse, Op::Exp(x), ty)
+                    }
+                } else {
+                    intern(&mut out, &mut cse, Op::Exp(x), ty)
+                }
+            }
+            Op::Rsqrt(x) => {
+                if let Some(vx) = cval(&out, x) {
+                    let rv = 1.0 / vx.sqrt();
+                    if vx > 0.0 && rv.is_finite() {
+                        intern(&mut out, &mut cse, Op::ConstF32(rv), ty)
+                    } else {
+                        intern(&mut out, &mut cse, Op::Rsqrt(x), ty)
+                    }
+                } else {
+                    intern(&mut out, &mut cse, Op::Rsqrt(x), ty)
                 }
             }
             Op::Neg(x) => {
@@ -553,6 +599,17 @@ pub fn optimize_graph(g: &Graph) -> Graph {
                 } else if let Some(vx) = cval(&out, x) {
                     let v2 = if dt == DType::BF16 { bf16_to_f32(f32_to_bf16_rne(vx)) } else { vx };
                     intern(&mut out, &mut cse, Op::ConstF32(v2), ty)
+                } else if let Op::BroadcastInDim { x: inner, broadcast_dims } = &out.node(x).op {
+                    // Hoist cast before broadcast so we convert the smaller tensor (often scalar) once.
+                    if out.ty(*inner).numel() < ty.numel() {
+                        let inner_id = *inner;
+                        let bdims = broadcast_dims.clone();
+                        let inner_ty = TensorType::new(out.ty(inner_id).shape.clone(), dt);
+                        let cast_inner = intern(&mut out, &mut cse, Op::Cast(inner_id, dt), inner_ty);
+                        intern(&mut out, &mut cse, Op::BroadcastInDim { x: cast_inner, broadcast_dims: bdims }, ty)
+                    } else {
+                        intern(&mut out, &mut cse, Op::Cast(x, dt), ty)
+                    }
                 } else if let Op::Cast(inner, mid) = out.node(x).op {
                     // Lossless BF16 -> F32 widening can be fused with downstream cast.
                     if out.ty(inner).dtype == DType::BF16 && mid == DType::F32 {
@@ -569,6 +626,12 @@ pub fn optimize_graph(g: &Graph) -> Graph {
                     x
                 } else if let Some(vx) = cval(&out, x) {
                     intern(&mut out, &mut cse, Op::ConstF32(vx), ty)
+                } else if let Op::BroadcastInDim { x: inner, .. } = out.node(x).op {
+                    if out.ty(inner).shape.is_empty() {
+                        intern(&mut out, &mut cse, Op::BroadcastInDim { x: inner, broadcast_dims: vec![] }, ty)
+                    } else {
+                        intern(&mut out, &mut cse, Op::BroadcastInDim { x, broadcast_dims }, ty)
+                    }
                 } else {
                     intern(&mut out, &mut cse, Op::BroadcastInDim { x, broadcast_dims }, ty)
                 }
@@ -668,6 +731,8 @@ pub fn emit_stablehlo_with_aliasing(g: &Graph, func_name: &str, aliases: &[(usiz
     let mut body = String::with_capacity(g.nodes.len() * 80);
     let mut need_zero_f32 = false;
     let mut need_zero_bf16 = false;
+    // Cache `cond NodeId -> i1 predicate SSA name` to avoid repeating `compare GT` per Select.
+    let mut pred_cache: HashMap<NodeId, String> = HashMap::new();
 
     for node in &g.nodes {
         let name = format!("%v{}", node.id.0);
@@ -691,6 +756,7 @@ pub fn emit_stablehlo_with_aliasing(g: &Graph, func_name: &str, aliases: &[(usiz
                 };
                 let _ = writeln!(body, "    {name}_p = stablehlo.compare GT, {}, {} : ({ty}, {ty}) -> {pred_ty}", v(*a), v(*b));
                 let _ = writeln!(body, "    {name} = stablehlo.convert {name}_p : ({pred_ty}) -> {ty}");
+                pred_cache.insert(node.id, format!("{name}_p"));
             }
             Op::Select { cond, on_true, on_false } => {
                 let pred_ty = if node.ty.shape.is_empty() {
@@ -699,14 +765,17 @@ pub fn emit_stablehlo_with_aliasing(g: &Graph, func_name: &str, aliases: &[(usiz
                     let ds: Vec<String> = node.ty.shape.iter().map(|d| d.to_string()).collect();
                     format!("tensor<{}xi1>", ds.join("x"))
                 };
-                if matches!(g.node(*cond).op, Op::CompareGt(_, _)) {
-                    let _ = writeln!(body, "    {name} = stablehlo.select {}_p, {}, {} : {pred_ty}, {ty}", v(*cond), v(*on_true), v(*on_false));
+                let pname = if let Some(cached) = pred_cache.get(cond) {
+                    cached.clone()
                 } else {
                     let cty = g.ty(*cond).mlir_str();
+                    let p = format!("{name}_p");
                     let _ = writeln!(body, "    {name}_z = stablehlo.constant dense<0.0> : {cty}");
-                    let _ = writeln!(body, "    {name}_p = stablehlo.compare GT, {}, {name}_z : ({cty}, {cty}) -> {pred_ty}", v(*cond));
-                    let _ = writeln!(body, "    {name} = stablehlo.select {name}_p, {}, {} : {pred_ty}, {ty}", v(*on_true), v(*on_false));
-                }
+                    let _ = writeln!(body, "    {p} = stablehlo.compare GT, {}, {name}_z : ({cty}, {cty}) -> {pred_ty}", v(*cond));
+                    pred_cache.insert(*cond, p.clone());
+                    p
+                };
+                let _ = writeln!(body, "    {name} = stablehlo.select {pname}, {}, {} : {pred_ty}, {ty}", v(*on_true), v(*on_false));
             }
             Op::Neg(x) => { let _ = writeln!(body, "    {name} = stablehlo.negate {} : {ty}", v(*x)); }
             Op::Abs(x) => { let _ = writeln!(body, "    {name} = stablehlo.abs {} : {ty}", v(*x)); }
@@ -977,11 +1046,9 @@ pub fn build_verifopt_step_graph(specs: &[ParamSpec], hp: GraphOptHyperparams) -
     let bc_floor = g.const_f32(1e-6, vec![], DType::F32);
     let bc1 = g.max(bc1_raw, bc_floor);
     let bc2 = g.max(bc2_raw, bc_floor);
-    let inv_bc1 = g.div(one_s, bc1);
     let rsqrt_bc2 = g.rsqrt(bc2);
-    let sqrt_bc2 = g.div(one_s, rsqrt_bc2);
-    let bc_ratio = g.mul(inv_bc1, sqrt_bc2);
-    let step_lr = g.mul(lr_safe, bc_ratio);
+    let bc_denom = g.mul(bc1, rsqrt_bc2);
+    let step_lr = g.div(lr_safe, bc_denom);
     let eps_s = g.const_f32(eps, vec![], DType::F32);
     let eps_eff = g.mul(eps_s, bc2);
     let wd_s = g.const_f32(hp.weight_decay, vec![], DType::F32);
@@ -1081,19 +1148,18 @@ pub fn build_verifopt_step_graph(specs: &[ParamSpec], hp: GraphOptHyperparams) -
             let exp_v = g.exp(exp_arg);
             let sc_exp = g.mul(exp_v, c015);
             let barrier = g.add(c025, sc_exp);
-            let p_clamped = g.select(below, barrier, p_new_f);
-            p_new_f = g.select(active_b, p_clamped, p_new_f);
+            p_new_f = g.select(below, barrier, p_new_f);
         }
 
-        // Exact freeze on inactive branch so BF16+Kahan round-trip never perturbs (p, c) when lr==0
+        // Exact freeze on inactive branch so BF16+Kahan round-trip never perturbs (p, c) when lr==0.
+        // Reuse `active_b` directly (no redundant BF16 cast of the predicate tensor).
         let p_new_cand = if s.dtype == DType::F32 { p_new_f } else { g.cast(p_new_f, s.dtype) };
-        let active_p = if s.dtype == DType::F32 { active_b } else { g.cast(active_b, s.dtype) };
-        let p_new = g.select(active_p, p_new_cand, p);
+        let p_new = g.select(active_b, p_new_cand, p);
         if let Some(c) = opt_c[i] {
             let p_hi_new_f = if s.dtype == DType::F32 { p_new_cand } else { g.cast(p_new_cand, DType::F32) };
             let c_new_f = g.sub(p_new_f, p_hi_new_f);
             let c_new_cand = if s.dtype == DType::F32 { c_new_f } else { g.cast(c_new_f, s.dtype) };
-            let c_new = g.select(active_p, c_new_cand, c);
+            let c_new = g.select(active_b, c_new_cand, c);
             out_c.push(c_new);
         }
         out_p.push(p_new);
@@ -1193,6 +1259,432 @@ pub fn step_verifopt_adamw_cautious_f32_inplace(
             w[i] = p_new_f;
             if let Some(ref mut cr) = kc {
                 cr[i] = 0.0;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Compact Low-Memory SSA Step Builder (Factored Row+Col v1/v2 + BF16 Momentum + Kahan-24bit)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecondMomentMode {
+    /// Full `[R, C]` (or `[N]`) F32 second moment (`4 B/param`).
+    FullF32,
+    /// Factored Adafactor-style Row `[R]` + Col `[C]` F32 second moment (`4*(R+C)/(R*C) B/param`).
+    /// Falls back to `FullF32` automatically for 1D tensors (`shape.len() != 2`).
+    FactoredRowColF32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompactParamSpec {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub dtype: DType,
+    pub m_dtype: DType,
+    pub v_mode: SecondMomentMode,
+    pub role: ParamRole,
+    pub kahan: bool,
+}
+
+impl CompactParamSpec {
+    /// Returns true when this parameter uses factored `(v1: [R], v2: [C])` second moments.
+    #[inline]
+    pub fn is_factored(&self) -> bool {
+        self.v_mode == SecondMomentMode::FactoredRowColF32 && self.shape.len() == 2
+    }
+
+    /// Exact optimizer state bytes per parameter (excluding weights): `m + v(or v1+v2) + kahan_c`.
+    pub fn state_bytes_per_param(&self) -> f64 {
+        let numel = self.shape.iter().copied().product::<usize>().max(1) as f64;
+        let m_b = match self.m_dtype { DType::F32 => 4.0, DType::BF16 => 2.0 } * numel;
+        let v_b = if self.is_factored() {
+            4.0 * ((self.shape[0] + self.shape[1]) as f64)
+        } else {
+            4.0 * numel
+        };
+        let c_b = if self.kahan {
+            (match self.dtype { DType::F32 => 4.0, DType::BF16 => 2.0 }) * numel
+        } else {
+            0.0
+        };
+        (m_b + v_b + c_b) / numel
+    }
+}
+
+/// Build a compact, low-memory declarative VerifOpt step graph supporting:
+///   - Factored Row+Col 2nd moments (`v1: [R], v2: [C]`) for 2D matrices (up to 4x state reduction)
+///   - Low-precision momentum (`m_dtype = BF16`, 2 B/param) with F32 accumulation
+///   - Kahan-24bit BF16 (`p_hi + c_lo`, FP32-level precision without FP32 master weights)
+///   - Cautious Momentum + Cautious Weight Decay + Smooth `C^1` RMSNorm barrier
+///   - Default-RED NaN/Inf fail-closed & exact `lr == 0` state freeze + PJRT `tf.aliasing_output`
+///
+/// Argument layout:
+///   `[params..., m..., v_slots (v or v1,v2 per param)..., kahan_c..., opt_step, grads..., lr, is_finite]`
+/// Output layout (1:1 aliased with leading mutable args):
+///   `[params_new..., m_new..., v_slots_new..., kahan_c_new..., opt_step_new]`
+pub fn build_verifopt_compact_step_graph(
+    specs: &[CompactParamSpec],
+    hp: GraphOptHyperparams,
+) -> VerifOptStepGraph {
+    let mut g = Graph::new();
+    let eps = hp.eps.max(1e-16);
+
+    let mut params = Vec::with_capacity(specs.len());
+    let mut opt_m = Vec::with_capacity(specs.len());
+    let mut opt_v: Vec<(NodeId, Option<NodeId>)> = Vec::with_capacity(specs.len());
+    let mut opt_c: Vec<Option<NodeId>> = Vec::with_capacity(specs.len());
+
+    for s in specs {
+        params.push(g.arg(format!("p.{}", s.name), s.shape.clone(), s.dtype, true));
+    }
+    for s in specs {
+        opt_m.push(g.arg(format!("opt.m.{}", s.name), s.shape.clone(), s.m_dtype, false));
+    }
+    for s in specs {
+        if s.is_factored() {
+            let v1 = g.arg(format!("opt.v1.{}", s.name), vec![s.shape[0]], DType::F32, false);
+            let v2 = g.arg(format!("opt.v2.{}", s.name), vec![s.shape[1]], DType::F32, false);
+            opt_v.push((v1, Some(v2)));
+        } else {
+            let v = g.arg(format!("opt.v.{}", s.name), s.shape.clone(), DType::F32, false);
+            opt_v.push((v, None));
+        }
+    }
+    for s in specs {
+        if s.kahan {
+            opt_c.push(Some(g.arg(format!("opt.c.{}", s.name), s.shape.clone(), s.dtype, false)));
+        } else {
+            opt_c.push(None);
+        }
+    }
+    let opt_step = g.arg("opt.step", vec![], DType::F32, false);
+    let n_mut_args = g.args.len();
+
+    let mut grads = Vec::with_capacity(specs.len());
+    for s in specs {
+        grads.push(g.arg(format!("g.{}", s.name), s.shape.clone(), s.dtype, false));
+    }
+    let lr_in = g.arg("lr", vec![], DType::F32, false);
+    let is_fin_in = g.arg("is_finite", vec![], DType::F32, false);
+
+    // Default-RED NaN/Inf fail-closed & exact lr == 0 freeze.
+    let zero_s = g.const_f32(0.0, vec![], DType::F32);
+    let one_s = g.const_f32(1.0, vec![], DType::F32);
+    let max_fin_s = g.const_f32(3.4e38, vec![], DType::F32);
+    let lr_gt0 = g.compare_gt(lr_in, zero_s);
+    let lr_fin = g.compare_gt(max_fin_s, lr_in);
+    let fin_ok = g.compare_gt(is_fin_in, zero_s);
+    let lr_ok = g.mul(lr_gt0, lr_fin);
+    let active = g.mul(lr_ok, fin_ok);
+    let lr_safe = g.select(active, lr_in, zero_s);
+    let step_new = g.add(opt_step, active);
+
+    // Hoisted exact AdamW bias correction.
+    let ln_b1 = g.const_f32(hp.beta1.ln(), vec![], DType::F32);
+    let ln_b2 = g.const_f32(hp.beta2.ln(), vec![], DType::F32);
+    let s_ln1 = g.mul(step_new, ln_b1);
+    let s_ln2 = g.mul(step_new, ln_b2);
+    let b1_t = g.exp(s_ln1);
+    let b2_t = g.exp(s_ln2);
+    let bc_floor = g.const_f32(1e-6, vec![], DType::F32);
+    let bc1_raw = g.sub(one_s, b1_t);
+    let bc2_raw = g.sub(one_s, b2_t);
+    let bc1 = g.max(bc1_raw, bc_floor);
+    let bc2 = g.max(bc2_raw, bc_floor);
+    let rsqrt_bc2 = g.rsqrt(bc2);
+    let bc_denom = g.mul(bc1, rsqrt_bc2);
+    let step_lr = g.div(lr_safe, bc_denom);
+    let eps_c = g.const_f32(eps, vec![], DType::F32);
+    let eps_eff = g.mul(eps_c, bc2);
+    let wd_c = g.const_f32(hp.weight_decay, vec![], DType::F32);
+    let lr_wd = g.mul(lr_safe, wd_c);
+
+    let mut out_p = Vec::with_capacity(specs.len());
+    let mut out_m = Vec::with_capacity(specs.len());
+    let mut out_v = Vec::new();
+    let mut out_c = Vec::new();
+
+    for (i, s) in specs.iter().enumerate() {
+        let p = params[i];
+        let m = opt_m[i];
+        let gp = grads[i];
+        let shape = s.shape.clone();
+
+        let pf_hi = if s.dtype == DType::F32 { p } else { g.cast(p, DType::F32) };
+        let pf = if let Some(c) = opt_c[i] {
+            let cf = if g.ty(c).dtype == DType::F32 { c } else { g.cast(c, DType::F32) };
+            g.add(pf_hi, cf)
+        } else {
+            pf_hi
+        };
+        let gf = if g.ty(gp).dtype == DType::F32 { gp } else { g.cast(gp, DType::F32) };
+        let mf = if s.m_dtype == DType::F32 { m } else { g.cast(m, DType::F32) };
+
+        let active_b = g.broadcast_in_dim(active, shape.clone(), vec![]);
+        let zero = g.const_f32(0.0, shape.clone(), DType::F32);
+        let gf_safe = g.select(active_b, gf, zero);
+
+        // 1st moment (computed in F32, stored in m_dtype)
+        let b1_t = g.const_f32(hp.beta1, shape.clone(), DType::F32);
+        let omb1_t = g.const_f32(1.0 - hp.beta1, shape.clone(), DType::F32);
+        let m_dec = g.mul(mf, b1_t);
+        let g_sc = g.mul(gf_safe, omb1_t);
+        let m_cand_f = g.add(m_dec, g_sc);
+        let m_new_f = g.select(active_b, m_cand_f, mf);
+        let m_new_store = if s.m_dtype == DType::F32 {
+            m_new_f
+        } else {
+            let mc = g.cast(m_cand_f, s.m_dtype);
+            g.select(active_b, mc, m)
+        };
+
+        // 2nd moment: Full F32 or Factored Row [R] + Col [C] F32
+        let g2 = g.mul(gf_safe, gf_safe);
+        let v_est = match opt_v[i] {
+            (v1, Some(v2)) => {
+                let r = shape[0];
+                let c = shape[1];
+                let active_r = g.broadcast_in_dim(active, vec![r], vec![]);
+                let active_c = g.broadcast_in_dim(active, vec![c], vec![]);
+                let r_sum = g.reduce_sum(g2, 1, false);
+                let inv_c_r = g.const_f32(1.0 / (c as f32), vec![r], DType::F32);
+                let r_obs = g.mul(r_sum, inv_c_r);
+                let c_sum = g.reduce_sum(g2, 0, false);
+                let inv_r_c = g.const_f32(1.0 / (r as f32), vec![c], DType::F32);
+                let c_obs = g.mul(c_sum, inv_r_c);
+                let vfloor_r = g.const_f32(1e-30, vec![r], DType::F32);
+                let vfloor_c = g.const_f32(1e-30, vec![c], DType::F32);
+                let b2_r = g.const_f32(hp.beta2, vec![r], DType::F32);
+                let omb2_r = g.const_f32(1.0 - hp.beta2, vec![r], DType::F32);
+                let v1_d = g.mul(v1, b2_r);
+                let r_o = g.mul(r_obs, omb2_r);
+                let v1_sum = g.add(v1_d, r_o);
+                let v1_cand = g.max(v1_sum, vfloor_r);
+                let b2_c = g.const_f32(hp.beta2, vec![c], DType::F32);
+                let omb2_c = g.const_f32(1.0 - hp.beta2, vec![c], DType::F32);
+                let v2_d = g.mul(v2, b2_c);
+                let c_o = g.mul(c_obs, omb2_c);
+                let v2_sum = g.add(v2_d, c_o);
+                let v2_cand = g.max(v2_sum, vfloor_c);
+                let v1_new = g.select(active_r, v1_cand, v1);
+                let v2_new = g.select(active_c, v2_cand, v2);
+                out_v.push(v1_new);
+                out_v.push(v2_new);
+
+                let v1_red = g.reduce_sum(v1_new, 0, false);
+                let inv_r_s = g.const_f32(1.0 / (r as f32), vec![], DType::F32);
+                let r_mean_raw = g.mul(v1_red, inv_r_s);
+                let vf_s = g.const_f32(1e-30, vec![], DType::F32);
+                let r_mean = g.max(r_mean_raw, vf_s);
+                let inv_r_mean = g.div(one_s, r_mean);
+                let inv_r_mean_b = g.broadcast_in_dim(inv_r_mean, vec![r], vec![]);
+                let v1_norm = g.mul(v1_new, inv_r_mean_b);
+                let v1_2d = g.broadcast_in_dim(v1_norm, shape.clone(), vec![0]);
+                let v2_2d = g.broadcast_in_dim(v2_new, shape.clone(), vec![1]);
+                g.mul(v1_2d, v2_2d)
+            }
+            (v, None) => {
+                let b2_t = g.const_f32(hp.beta2, shape.clone(), DType::F32);
+                let omb2_t = g.const_f32(1.0 - hp.beta2, shape.clone(), DType::F32);
+                let v_d = g.mul(v, b2_t);
+                let g2_s = g.mul(g2, omb2_t);
+                let v_cand = g.add(v_d, g2_s);
+                let v_new = g.select(active_b, v_cand, v);
+                out_v.push(v_new);
+                v_new
+            }
+        };
+
+        // Cautious Momentum
+        let gm = g.mul(gf_safe, m_new_f);
+        let agree = g.compare_gt(gm, zero);
+        let u = g.select(agree, m_new_f, zero);
+
+        let eps_eff_b = g.broadcast_in_dim(eps_eff, shape.clone(), vec![]);
+        let step_lr_b = g.broadcast_in_dim(step_lr, shape.clone(), vec![]);
+        let ve = g.add(v_est, eps_eff_b);
+        let rs = g.rsqrt(ve);
+        let u_rs = g.mul(u, rs);
+        let mut delta = g.mul(u_rs, step_lr_b);
+
+        // Cautious Weight Decay
+        match s.role {
+            ParamRole::Matrix2D => {
+                let u_pf = g.mul(u, pf);
+                let cwd_mask = g.compare_gt(u_pf, zero);
+                let lr_wd_b = g.broadcast_in_dim(lr_wd, shape.clone(), vec![]);
+                let decay_raw = g.mul(pf, lr_wd_b);
+                let decay_term = g.select(cwd_mask, decay_raw, zero);
+                delta = g.add(delta, decay_term);
+            }
+            ParamRole::NormGain1D => {
+                let one = g.const_f32(1.0, shape.clone(), DType::F32);
+                let pf_m1 = g.sub(pf, one);
+                let u_pm1 = g.mul(u, pf_m1);
+                let cwd_mask = g.compare_gt(u_pm1, zero);
+                let lr_wd_b = g.broadcast_in_dim(lr_wd, shape.clone(), vec![]);
+                let decay_raw = g.mul(pf_m1, lr_wd_b);
+                let decay_term = g.select(cwd_mask, decay_raw, zero);
+                delta = g.add(delta, decay_term);
+            }
+            ParamRole::NoDecay => {}
+        }
+
+        let mut p_new_f = g.sub(pf, delta);
+        if s.role == ParamRole::NormGain1D {
+            let c040 = g.const_f32(0.40, shape.clone(), DType::F32);
+            let c025 = g.const_f32(0.25, shape.clone(), DType::F32);
+            let c015 = g.const_f32(0.15, shape.clone(), DType::F32);
+            let inv_015 = g.const_f32(1.0 / 0.15, shape.clone(), DType::F32);
+            let below = g.compare_gt(c040, p_new_f);
+            let diff_raw = g.sub(p_new_f, c040);
+            let diff_safe = g.select(below, diff_raw, zero);
+            let exp_arg = g.mul(diff_safe, inv_015);
+            let exp_v = g.exp(exp_arg);
+            let sc_exp = g.mul(exp_v, c015);
+            let barrier = g.add(c025, sc_exp);
+            p_new_f = g.select(below, barrier, p_new_f);
+        }
+
+        let p_new_cand = if s.dtype == DType::F32 { p_new_f } else { g.cast(p_new_f, s.dtype) };
+        let p_new = g.select(active_b, p_new_cand, p);
+        if let Some(c) = opt_c[i] {
+            let p_hi_new_f = if s.dtype == DType::F32 { p_new_cand } else { g.cast(p_new_cand, DType::F32) };
+            let c_new_f = g.sub(p_new_f, p_hi_new_f);
+            let c_new_cand = if s.dtype == DType::F32 { c_new_f } else { g.cast(c_new_f, s.dtype) };
+            let c_new = g.select(active_b, c_new_cand, c);
+            out_c.push(c_new);
+        }
+        out_p.push(p_new);
+        out_m.push(m_new_store);
+    }
+
+    g.outputs = out_p
+        .into_iter()
+        .chain(out_m)
+        .chain(out_v)
+        .chain(out_c)
+        .chain(std::iter::once(step_new))
+        .collect();
+    debug_assert_eq!(g.outputs.len(), n_mut_args);
+    let aliases: Vec<(usize, usize)> = (0..n_mut_args).map(|i| (i, i)).collect();
+    VerifOptStepGraph { graph: g, aliases }
+}
+
+/// Zero-allocation direct pure-Rust fused kernel for **Factored Row+Col `v1`/`v2` + BF16/F32 momentum +
+/// Kahan-24bit BF16 + Cautious Momentum/WD**, matching `build_verifopt_compact_step_graph` to `< 1e-6`.
+#[allow(clippy::too_many_arguments)]
+pub fn step_verifopt_compact_matrix_f32_inplace(
+    w: &mut [f32],
+    g: &[f32],
+    m: &mut [f32],
+    v1: &mut [f32],
+    v2: &mut [f32],
+    mut kahan_c: Option<&mut [f32]>,
+    step_inout: &mut f32,
+    rows: usize,
+    cols: usize,
+    lr: f32,
+    role: ParamRole,
+    hp: GraphOptHyperparams,
+    is_fin: bool,
+    w_bf16_round: bool,
+    m_bf16_round: bool,
+) {
+    if !is_fin || !lr.is_finite() || lr <= 0.0 || !step_inout.is_finite() || rows == 0 || cols == 0 {
+        return;
+    }
+    let next_step = *step_inout + 1.0;
+    *step_inout = next_step;
+    let bc1 = (1.0 - (next_step * hp.beta1.ln()).exp()).max(1e-6);
+    let bc2 = (1.0 - (next_step * hp.beta2.ln()).exp()).max(1e-6);
+    let step_lr = lr / (bc1 * (1.0 / bc2.sqrt()));
+    let eps_eff = hp.eps.max(1e-16) * bc2;
+    let lr_wd = lr * hp.weight_decay;
+    let om_b1 = 1.0 - hp.beta1;
+    let om_b2 = 1.0 - hp.beta2;
+    let inv_c = 1.0 / (cols as f32);
+    let inv_r = 1.0 / (rows as f32);
+
+    // Pass 1: Row & Col second-moment observations (stack scratch for cols <= 2048).
+    let mut c_stack = [0.0f32; 2048];
+    let mut c_heap = Vec::new();
+    let c_obs: &mut [f32] = if cols <= c_stack.len() {
+        let s = &mut c_stack[..cols];
+        s.fill(0.0);
+        s
+    } else {
+        c_heap.resize(cols, 0.0);
+        &mut c_heap[..]
+    };
+    let mut r_sum_v1 = 0.0f32;
+    for r in 0..rows {
+        let base = r * cols;
+        let mut r_acc = 0.0f32;
+        for c in 0..cols {
+            let gf = if w_bf16_round { bf16_to_f32(f32_to_bf16_rne(g[base + c])) } else { g[base + c] };
+            let g2 = gf * gf;
+            r_acc += g2;
+            c_obs[c] += g2;
+        }
+        let v1_n = (hp.beta2 * v1[r] + om_b2 * (r_acc * inv_c)).max(1e-30);
+        v1[r] = v1_n;
+        r_sum_v1 += v1_n;
+    }
+    let inv_r_mean = 1.0 / (r_sum_v1 * inv_r).max(1e-30);
+    for c in 0..cols {
+        v2[c] = (hp.beta2 * v2[c] + om_b2 * (c_obs[c] * inv_r)).max(1e-30);
+    }
+
+    // Pass 2: Fused Cautious Momentum + CWD + Kahan-24bit BF16 update.
+    for r in 0..rows {
+        let base = r * cols;
+        let v1_norm = v1[r] * inv_r_mean;
+        for c in 0..cols {
+            let idx = base + c;
+            let p_hi = if w_bf16_round { bf16_to_f32(f32_to_bf16_rne(w[idx])) } else { w[idx] };
+            let pf = if let Some(ref cr) = kahan_c {
+                let cf = if w_bf16_round { bf16_to_f32(f32_to_bf16_rne(cr[idx])) } else { cr[idx] };
+                p_hi + cf
+            } else {
+                p_hi
+            };
+            let gf = if w_bf16_round { bf16_to_f32(f32_to_bf16_rne(g[idx])) } else { g[idx] };
+            let mf = if m_bf16_round { bf16_to_f32(f32_to_bf16_rne(m[idx])) } else { m[idx] };
+            let mn_f = hp.beta1 * mf + om_b1 * gf;
+            m[idx] = if m_bf16_round { bf16_to_f32(f32_to_bf16_rne(mn_f)) } else { mn_f };
+
+            let u = if gf * mn_f > 0.0 { mn_f } else { 0.0 };
+            let v_est = v1_norm * v2[c];
+            let mut delta = step_lr * u * (1.0 / (v_est + eps_eff).sqrt());
+            match role {
+                ParamRole::Matrix2D => {
+                    if u * pf > 0.0 {
+                        delta += pf * lr_wd;
+                    }
+                }
+                ParamRole::NormGain1D => {
+                    let pm1 = pf - 1.0;
+                    if u * pm1 > 0.0 {
+                        delta += pm1 * lr_wd;
+                    }
+                }
+                ParamRole::NoDecay => {}
+            }
+            let p_new_f = pf - delta;
+            if w_bf16_round {
+                let p_hi_new = bf16_to_f32(f32_to_bf16_rne(p_new_f));
+                w[idx] = p_hi_new;
+                if let Some(ref mut cr) = kahan_c {
+                    cr[idx] = bf16_to_f32(f32_to_bf16_rne(p_new_f - p_hi_new));
+                }
+            } else {
+                w[idx] = p_new_f;
+                if let Some(ref mut cr) = kahan_c {
+                    cr[idx] = 0.0;
+                }
             }
         }
     }
